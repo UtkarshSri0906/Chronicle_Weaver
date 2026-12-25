@@ -12,3 +12,6 @@ bug.txt
 
 # Local game saves (optional - keep if you don't want personal saves public)
 saves/
+
+#temp Files
+tempCodeRunnerFile.py

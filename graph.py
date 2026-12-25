@@ -89,6 +89,15 @@ def custom_tool_node(state: AgentState) -> dict:
 
             # Switch phase from Setup -> Gameplay immediately after Step 1B save succeeds
             if name == "initialize_campaign_save":
+                if  current_save_path is not None:
+                    tool_messages.append(
+                        ToolMessage(
+                            content="Skipped duplicate initialize_campaign_save (campaign already initialized).",
+                            name=name,
+                            tool_call_id=call_id,
+                            )
+                    )
+                    continue
                 current_save_path = str(_safe_save_path(args["campaign_title"]))
         except Exception as exc:
             content = f"Tool error in '{name}': {exc}"
