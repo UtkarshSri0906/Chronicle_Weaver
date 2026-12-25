@@ -11,7 +11,7 @@ load_dotenv()
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 _KEY_ENV_VARS = ("GEMINI_API_KEY_1", "GEMINI_API_KEY_2")
 _BOUND_CACHE: dict[tuple[str, ...], Runnable] = {}
-
+_STRUCTURED_CACHE: dict[type, Runnable] = {}
 
 def _load_api_keys() -> list[str]:
     """Reads configured Gemini API keys from .env, ignoring blanks and duplicates."""
@@ -67,7 +67,33 @@ def get_bound_llm(tools: Sequence[BaseTool]) -> Runnable:
     _BOUND_CACHE[cache_key] = runnable
     return runnable
 
+def get_structured_turn_llm(schema: type) -> Runnable:
+    """
+    Returns a cached Gemini runnable configured for structured output with
+    the same API-key fallback chain used by get_bound_llm.
+    """
+    if schema in _STRUCTURED_CACHE:
+        return _STRUCTURED_CACHE[schema]
+
+    api_keys = _load_api_keys()
+    if not api_keys:
+        raise ValueError(
+            "No Gemini API keys found. Set GEMINI_API_KEY_1 (and optionally GEMINI_API_KEY_2) in .env."
+        )
+
+    model_name = os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip() or DEFAULT_GEMINI_MODEL
+    clients = [
+        _build_gemini_client(key, model_name).with_structured_output(schema)
+        for key in api_keys
+    ]
+
+    runnable: Runnable = (
+        clients[0] if len(clients) == 1 else clients[0].with_fallbacks(clients[1:])
+    )
+    _STRUCTURED_CACHE[schema] = runnable
+    return runnable
 
 def clear_llm_cache() -> None:
     """Clears cached bound runnables (useful if env vars change at runtime)."""
     _BOUND_CACHE.clear()
+    _STRUCTURED_CACHE.clear()

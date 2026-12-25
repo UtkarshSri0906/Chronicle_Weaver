@@ -207,8 +207,8 @@ def _render_live_sheet(state: GameState, save_path: str) -> None:
         st.info("🧭 Mode: Exploration")
 
     clock_col, loc_col = st.columns(2)
-    clock_col.metric("World Clock", f"Day {state.day}, {state.time_hhmm}")
-    loc_col.metric("Location", state.current_location)
+    clock_col.markdown(f"**World Clock**  \nDay {state.day}, {state.time_hhmm}")
+    loc_col.markdown(f"**Location**  \n{state.current_location}")
     st.caption(f"Last Safe Checkpoint: {state.last_safe_checkpoint}")
 
     hero_tab, party_tab, quest_tab, log_tab = st.tabs(
@@ -227,7 +227,9 @@ def _render_live_sheet(state: GameState, save_path: str) -> None:
         st.progress(_safe_ratio(p.mp, p.max_mp))
         st.write(f"XP: **{p.xp}/{p.max_xp}**")
         st.progress(_safe_ratio(p.xp, p.max_xp))
-
+        if p.status_effects:
+            st.markdown("**Active Effects:** " + ", ".join(p.status_effects))
+        
         row1 = st.columns(3)
         row2 = st.columns(2)
         for col, key in zip(row1, ("STR", "AGI", "VIT")):
@@ -235,8 +237,7 @@ def _render_live_sheet(state: GameState, save_path: str) -> None:
         for col, key in zip(row2, ("INT", "LUK")):
             col.metric(key, p.stats.get(key, 10))
 
-        if p.status_effects:
-            st.markdown("**Active Effects:** " + ", ".join(p.status_effects))
+        
 
         if p.currencies:
             st.markdown("**Currencies**")
@@ -465,12 +466,13 @@ def _execute_turn(user_text: str) -> None:
             try:
                 config = {
                     "configurable": {"thread_id": st.session_state.thread_id},
-                    "recursion_limit": 12,
+                    "recursion_limit": 16,
                 }
                 result = st.session_state.graph.invoke(
                     {
                         "messages": [HumanMessage(content=user_text)],
                         "save_path": st.session_state.save_path,
+                        "finalized_turn": False
                     },
                     config=config,
                 )

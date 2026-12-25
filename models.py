@@ -140,3 +140,14 @@ class GameState(BaseModel):
     recruited_roster: list[Companion] = Field(default_factory=list)
     quests: list[Quest] = Field(default_factory=list)
     chronicle_log: list[str] = Field(default_factory=list)
+    
+class TurnResponse(BaseModel):
+    narration: str = Field(description="Final scene narration and choices for the player.")
+    currency_deltas: dict[str, int] = Field(
+        default_factory=dict,
+        description="Canonical currency gains/losses for this turn, e.g. {'System Coins': 15}.",
+    )
+    mode_override: Literal["Exploration", "Combat"] | None = Field(
+        default=None,
+        description="Only set if the turn explicitly ends combat ('Exploration') or enters it ('Combat').",
+    )

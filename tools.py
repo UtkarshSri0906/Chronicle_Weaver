@@ -155,11 +155,12 @@ def advance_time(save_path: SavePathArg, minutes: int) -> str:
                         alerts.append(
                             f"Support Mission ready for return: '{quest.title}' "
                             f"(Assigned: {', '.join(quest.assigned_members) or 'None'}). "
-                            f"Call manage_quest(action='update', title='{quest.title}', status='Completed') once resolved."
+                            f" Call manage_quest(action='update', title='{quest.title}', status='Completed') once resolved."
+                            f" Also call manage_inventory_and_currency(currency_deltas=...) for any coins/rewards granted."
                         )
                     else:
                         alerts.append(f"Quest deadline reached/expired: '{quest.title}'."
-                        f"Call manage_quest(action='update', title='{quest.title}', status='Failed') if missed.")
+                        f" Call manage_quest(action='update', title='{quest.title}', status='Failed') if missed.")
 
         # Check Companion knockout rescue windows
         for comp in state.recruited_roster:
@@ -228,8 +229,12 @@ def update_character_vitals(
 ) -> str:
     """
     Modifies HP, MP, XP (with auto level-up), core stats (STR/AGI/VIT/INT/LUK),
-    and status effects for the protagonist or any companion. Automatically opens a
-    1-2 hour rescue window if a companion drops to 0 HP.
+    and status effects for the protagonist or any companion.
+    - Use mp_delta for freeform/non-skill MP use outside roll_combat_action
+      (e.g., coating a sword before a fight, channeling mana, magic light).
+    - Sign rule: SPENDING/DAMAGE uses negative values (mp_delta=-5, hp_delta=-10);
+      healing/restoration uses positive values (mp_delta=5).
+    Automatically opens a 1-2 hour rescue window if a companion drops to 0 HP.
     """
     
     with _STATE_LOCK:
@@ -241,6 +246,8 @@ def update_character_vitals(
         notes: list[str] = []
 
         # HP & MP clamping
+        if mp_delta < 0 and char.mp < abs(mp_delta): 
+            return f"Action failed: {char.name} has {char.mp} MP, needs {abs(mp_delta)} MP."
         if hp_delta:
             char.hp = max(0, min(char.max_hp, char.hp + hp_delta))
             notes.append(f"HP: {char.hp}/{char.max_hp}")
@@ -350,6 +357,9 @@ def manage_inventory_and_currency(
     Adds/removes non-currency items from the protagonist's inventory, updates currencies
     (preventing negative balances), or updates the protagonist's rank_title.
     Do NOT pass coins, money, or currencies in add_items—record them only in currency_deltas.
+    Always call this for ANY currency gain or loss—including Constellation coin
+    donations, quest payouts, NPC tips/bribes, market sales, or looted purses.
+    Example for Constellation donations: manage_inventory_and_currency(currency_deltas={"System Coins": 10})
     """
     with _STATE_LOCK:
         state = load_state(save_path)
@@ -388,7 +398,32 @@ def manage_inventory_and_currency(
         save_state(state)
         return " | ".join(notes) if notes else "No inventory or currency changes."
 
-
+def apply_currency_deltas_to_save(save_path: str, currency_deltas: dict[str, int]) -> str:
+    """Applies canonicalized currency deltas under _STATE_LOCK; skips negative-floor errors."""
+    if not currency_deltas:
+        return ""
+    with _STATE_LOCK:
+        state = load_state(save_path)
+        p = state.protagonist
+        applied: dict[str, int] = {}
+        for raw_currency, delta in currency_deltas.items():
+            if not isinstance(delta, int) or delta == 0:
+                continue
+            clean_key = re.sub(r"[^a-zA-Z\s]+", " ", str(raw_currency)).strip()
+            clean_key = " ".join(clean_key.split()).title()
+            existing_key = next(
+                (k for k in p.currencies if k.lower() == clean_key.lower()),
+                clean_key,
+            )
+            current = p.currencies.get(existing_key, 0)
+            if current + delta < 0:
+                continue
+            p.currencies[existing_key] = current + delta
+            applied[existing_key] = delta
+        if applied:
+            save_state(state)
+            return f"Currencies: {p.currencies}"
+        return ""
 # ==============================================================================
 # 5. PARTY, ROSTER & QUEST TOOLS
 # ==============================================================================
@@ -477,6 +512,12 @@ def manage_quest(
     """
     Adds a new Main/Side/Support Quest or updates an existing quest's status,
     objectives, assigned roster members, or deadline.
+    - For action="add": put `title` INSIDE `quest` (e.g., quest={"title": "...",
+      "category": "Side", "description": "...", "objectives": [...], "rewards": {...}}).
+      Do NOT pass top-level `title` when adding.
+    - For action="update": pass top-level `title` (exact existing quest title) plus
+      only the fields changing (`status`, `objectives`, `assigned_members`, `deadline`).
+      Do NOT pass `quest` when updating.
     """
     with _STATE_LOCK:
         state = load_state(save_path)
@@ -495,9 +536,22 @@ def manage_quest(
         existing = next((q for q in state.quests if q.title.lower() == lookup), None)
         if not existing:
             return f"Quest '{title}' not found."
+         
+        previous_status = existing.status
+        reward_note = ""
 
         if status:
             existing.status = status
+            if status == "Completed" and previous_status != "Completed" and existing.rewards:
+                granted: dict[str, int] = {}
+                for key, amount in existing.rewards.items():
+                    if isinstance(amount, int) and amount > 0:
+                        state.protagonist.currencies[key] = (
+                            state.protagonist.currencies.get(key, 0) + amount
+                        )
+                        granted[key] = amount
+                if granted:
+                    reward_note += f" | Credited currencies: {granted}"
         if objectives is not None:
             existing.objectives = objectives
         if assigned_members is not None:
@@ -506,7 +560,8 @@ def manage_quest(
             existing.deadline = deadline
 
         save_state(state)
-        reward_note = f" | Listed Rewards: {existing.rewards}" if existing.status == "Completed" else ""
+        if existing.status == "Completed" and not reward_note:
+            reward_note = f" | Listed Rewards: {existing.rewards}"
         return f"Quest '{existing.title}' updated -> Status: {existing.status}{reward_note}"
 
 
@@ -542,6 +597,7 @@ def roll_combat_action(
     base_power: int,
     stat_used: Literal["STR", "AGI", "INT"] = "STR",
     skill_name: str | None = None,
+    extra_mp_cost: int = 0,
     tactical_conditions: list[TacticalTag] | None = None,
     attacker_stat_override: int = 10,
     attacker_luk_override: int = 10,
@@ -549,14 +605,21 @@ def roll_combat_action(
     elemental_multiplier: float = 1.0,
 ) -> str:
     """
-    Deterministically resolves one attack or skill in combat:
-    - Deducts MP if attacker is a party member using an Active skill.
-    - Calculates crit chance from base LUK + scenario-driven tactical_conditions.
+    Deterministically resolves one attack or skill in combat.
+    ALWAYS pass all 3 required fields: attacker_name, target_name, and base_power.
+    - attacker_name: Exact protagonist/companion name or enemy name (never omit).
+    - target_name: Exact target name (never omit).
+    - base_power: Positive integer skill/attack power (never omit).
+    - Deducts MP if attacker is a party member using an Active skill (+ extra_mp_cost).
+    - Calculates crit chance from base LUK + tactical_conditions.
     - Applies HP damage automatically if target is the protagonist or a companion.
-    Returns exact RPG combat numbers for the GM to narrate.
     """
     with _STATE_LOCK:
         state = load_state(save_path)
+        mode_note = ""
+        if state.mode != "Combat":
+            state.mode = "Combat"
+            mode_note = " | Mode -> Combat"
         attacker = _find_character(state, attacker_name)
         target = _find_character(state, target_name)
 
@@ -565,6 +628,9 @@ def roll_combat_action(
             stat_val = attacker.stats.get(stat_used, 10)
             luk_val = attacker.stats.get("LUK", 10)
 
+            extra_cost = max(0, extra_mp_cost)
+            skill_cost = 0
+            skill_label = ""
             if skill_name:
                 skill = next(
                     (s for s in attacker.skills if s.name.lower() == skill_name.strip().lower()),
@@ -572,11 +638,20 @@ def roll_combat_action(
                 )
                 if not skill:
                     return f"{attacker.name} does not possess skill '{skill_name}'."
-                cost = 0 if skill.category == "Passive" else skill.mp_cost
-                if attacker.mp < cost:
-                    return f"Action failed: {attacker.name} has {attacker.mp} MP, needs {cost} MP for '{skill.name}'."
-                attacker.mp -= cost
-                mp_note = f" (-{cost} MP; {attacker.mp}/{attacker.max_mp} MP left)"
+                skill_cost = 0 if skill.category == "Passive" else skill.mp_cost
+                skill_label = f"'{skill.name}'"
+
+            total_cost = skill_cost + extra_cost
+            if total_cost > 0:
+                if attacker.mp < total_cost:
+                    reason = skill_label or "freeform mana use"
+                    return (
+                        f"Action failed: {attacker.name} has {attacker.mp} MP, "
+                        f"needs {total_cost} MP for {reason}."
+                    )
+                attacker.mp -= total_cost
+                mp_note = f" (-{total_cost} MP; {attacker.mp}/{attacker.max_mp} MP left)"
+            
         else:
             stat_val = attacker_stat_override
             luk_val = attacker_luk_override
@@ -621,9 +696,99 @@ def roll_combat_action(
         return (
             f"[Combat Roll] {attacker_name} attacks {target_name}{skill_tag}{mp_note} -> "
             f"{final_damage} DMG{crit_tag} "
-            f"(Crit Chance: {int(round(total_crit_chance * 100))}%{tactics_note}).{target_note}"
+            f"(Crit Chance: {int(round(total_crit_chance * 100))}%{tactics_note}).{target_note}{mode_note}"
         )
-    
+
+def roll_stat_check(
+    save_path: SavePathArg,
+    target_name: str,
+    stat_used: Literal["STR", "AGI", "VIT", "INT", "LUK"],
+    dc: int,
+    action_label: str,
+    check_type: Literal["Check", "Save"] = "Check",
+    skill_name: str | None = None,
+    context_bonus: int = 0,
+    roll_mode: Literal["normal", "advantage", "disadvantage"] = "normal",
+) -> str:
+    """
+    Deterministically resolves an RPG stat check or saving throw (1d20 + Stat Mod
+    + Skill Bonus + Context Bonus vs. DC) using the character's live stats.
+    - Works for both out-of-combat DC checks (Stealth, Appraise, Persuade, Lockpick)
+      and in-combat maneuvers/saves (Inspect, Feint, Dodge, Parry, VIT/INT/AGI/LUK saves).
+    - Returns a formatted [System: ...] roll line to echo verbatim in narration.
+    """
+    with _STATE_LOCK:
+        state = load_state(save_path)
+        char = _find_character(state, target_name)
+        if not char:
+            return f"Character '{target_name}' not found."
+
+        dc = max(1, dc)
+        stat_val = char.stats.get(stat_used, 10)
+        stat_mod = stat_val // 2
+
+        # Skill bonus aligned to Skill.level (0 = Unique/Unlevelable -> +6)
+        skill_bonus = 0
+        skill_note = ""
+        if skill_name and skill_name.strip().lower() != "none":
+            skill = next(
+                (s for s in char.skills if s.name.lower() == skill_name.strip().lower()),
+                None,
+            )
+            if skill:
+                if skill.level == 0:
+                    skill_bonus = 10
+                else:
+                    skill_bonus = skill.level
+                skill_note = f" + {skill_bonus} ({skill.name})"
+            else:
+                skill_note = f" + 0 ('{skill_name}' not owned)"
+
+        # Roll 1d20 (or 2d20 for advantage/disadvantage)
+        if roll_mode == "advantage":
+            r1, r2 = random.randint(1, 20), random.randint(1, 20)
+            raw_roll = max(r1, r2)
+            roll_display = f"{raw_roll} [Adv: {r1}, {r2}]"
+        elif roll_mode == "disadvantage":
+            r1, r2 = random.randint(1, 20), random.randint(1, 20)
+            raw_roll = min(r1, r2)
+            roll_display = f"{raw_roll} [Dis: {r1}, {r2}]"
+        else:
+            raw_roll = random.randint(1, 20)
+            roll_display = str(raw_roll)
+
+        if raw_roll == 20:
+            roll_display += " (Nat 20)"
+        elif raw_roll == 1:
+            roll_display += " (Nat 1)"
+
+        total = raw_roll + stat_mod + skill_bonus + context_bonus
+        margin = total - dc
+
+        if raw_roll == 20 or (raw_roll != 1 and margin >= 10):
+            outcome = "CRITICAL SUCCESS"
+        elif raw_roll == 1 or margin < 0:
+            outcome = "FAILURE"
+        elif margin >= 5:
+            outcome = "SUCCESS"
+        else:
+            outcome = "NEAR Success (Success at a Cost)"
+
+        stat_sign = "+" if stat_mod >= 0 else "-"
+        stat_part = f" {stat_sign} {abs(stat_mod)} ({stat_used})"
+
+        ctx_part = ""
+        if context_bonus != 0:
+            ctx_sign = "+" if context_bonus > 0 else "-"
+            ctx_part = f" {ctx_sign} {abs(context_bonus)} (Context)"
+
+        return (
+            f"[System: {char.name} | {stat_used} {check_type} ({action_label}) — "
+            f"Rolled {roll_display}{stat_part}{skill_note}{ctx_part} = "
+            f"{total} vs. DC {dc} -> {outcome}]"
+        )    
+
+
 # ==============================================================================
 # 7. TOOL REGISTRIES FOR AGENT BINDING (Phase 3)
 # ==============================================================================
@@ -642,4 +807,5 @@ GAMEPLAY_TOOLS = [
     update_companion_status,
     manage_quest,
     roll_combat_action,
+    roll_stat_check,
 ]
