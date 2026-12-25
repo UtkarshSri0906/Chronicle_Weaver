@@ -1,0 +1,14 @@
+# Secrets
+.env
+
+# Virtual environment & cache
+venv/
+.venv/
+__pycache__/
+*.pyc
+
+#debug files
+bug.txt
+
+# Local game saves (optional - keep if you don't want personal saves public)
+saves/

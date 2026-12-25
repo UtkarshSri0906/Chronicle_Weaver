@@ -1,0 +1,16 @@
+chronicle-weaver/
+├── .venv/                  <-- Auto-managed by Python (don't put your files here)
+├── prompts/
+│   ├── core_gm.md
+│   └── combat_rules.md
+├── saves/
+│   └── campaign_01.json
+├── .env                    <-- Your Gemini API key
+├── .gitignore              <-- Lists .venv/ and .env
+├── models.py               <-- Pydantic GameState schemas
+├── tools.py                <-- Python state-tracking functions
+├── prompt_builder.py
+├── graph.py
+├── llm.py
+├── app.py                  <-- Streamlit UI
+└── requirements.txt        <-- List of installed packages
