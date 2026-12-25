@@ -114,7 +114,14 @@ class Quest(BaseModel):
     category: Literal["Main", "Side", "Support"]
     description: str
     objectives: list[str]
-    rewards: dict[str, int] = Field(default_factory=dict)  # e.g., {"gold": 100, "Health Potion":1}
+    rewards: dict[str, int] = Field(
+    default_factory=dict,
+    description='Mapping of reward name to integer amount, e.g. {"Copper Coins": 12, "Gold": 5}. Pass a JSON object, not a string.',
+    )
+    @field_validator("rewards", mode="before")
+    @classmethod
+    def parse_rewards(cls, value: Any) -> Any:
+        return _coerce_currency_dict(value)  # e.g., {"gold": 100, "Health Potion":1}
     status: Literal["Active", "Completed", "Failed"] = "Active"
     deadline: str = ""  # e.g., "Day 5, 18:00" if time-sensitive
     assigned_members: list[str] = Field(default_factory=list) # Name of the protagonist or companion assigned to the quest
