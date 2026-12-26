@@ -1,9 +1,9 @@
 import re
 from pydantic import BaseModel, Field, field_validator
-from typing_extensions import Any,Literal, TypedDict
+from pydantic.json_schema import SkipJsonSchema, WithJsonSchema
+from typing_extensions import Annotated, Any, Literal, TypedDict
 import ast
 import json
-from collections import Counter
 import string
 
 SubgenreKey = Literal[
@@ -100,6 +100,22 @@ class Skill(BaseModel):
     mp_cost: int = 0 # Always 0 for Passive; >= 0 for Active
     restriction_or_trigger: str = "None" # Covers item costs, thematic impact OR passive activation triggers
 
+AttackElement = Literal["physical", "fire", "ice", "lightning", "wind", "earth", "water", "poison", "holy", "dark"]
+
+class DamageBonus(BaseModel):
+    element: Literal["all", "physical", "fire", "ice", "lightning", "wind", "earth", "water", "poison", "holy", "dark"]
+    percent: int
+
+class Gear(BaseModel):
+    """Bonuses an item grants while equipped."""
+    name: str
+    STR: int = 0
+    AGI: int = 0
+    VIT: int = 0
+    INT: int = 0
+    LUK: int = 0
+    damage_bonuses: list[DamageBonus] = Field(default_factory=list)
+
 class Character(BaseModel):
     name: str
     age: str
@@ -119,24 +135,66 @@ class Character(BaseModel):
     stats: Stats = Field(default_factory=lambda: {"STR": 10, "AGI": 10, "VIT": 10, "INT": 10, "LUK": 10})
     skills: list[Skill] = Field(default_factory=list)
     status_effects: list[str] = Field(default_factory=list)
-    effect_rounds: dict[str, int] = Field(default_factory=dict)
+    effect_rounds: SkipJsonSchema[dict[str, int]] = Field(default_factory=dict)
         
+class InventoryItem(BaseModel):
+    quantity: int = Field(default=1, ge=1)
+    equipped: bool = False
+
+
+# Gemini cannot express open-ended dicts, so it is shown a list of item objects
+_INVENTORY_SCHEMA = {
+    "type": "array",
+    "description": "Items carried. Set equipped=true for gear being worn or wielded.",
+    "items": {
+        "type": "object",
+        "properties": {"name": {"type": "string"}, "quantity": {"type": "integer"}, "equipped": {"type": "boolean"}},
+        "required": ["name"],
+    },
+}
+
+
+def _parse_inventory(value: Any) -> Any:
+    """Accepts old saves ({name: qty} or [name]), item objects or text; returns {name: item}."""
+    if isinstance(value, str):
+        text = value.strip()
+        if text.lower() in {"", "none", "n/a", "nil", "empty"}:
+            return {}
+        if text[0] in "[{":
+            try:
+                value = json.loads(text)
+            except json.JSONDecodeError:
+                return value
+        else:
+            value = [part.strip() for part in re.split(r"[,;]", text) if part.strip()]
+    if isinstance(value, dict):
+        value = [
+            {"name": n, **(dict(v) if isinstance(v, (dict, InventoryItem)) else {"quantity": v})}
+            for n, v in value.items()
+        ]
+    if not isinstance(value, list):
+        return value
+    items: dict[str, dict] = {}
+    for entry in value:
+        if isinstance(entry, str):
+            m = re.match(r"^(\d+)\s*x?\s+(.+)$", entry.strip())
+            entry = {"name": m[2], "quantity": int(m[1])} if m else {"name": entry}
+        qty = int(entry.get("quantity", 1))
+        if qty <= 0:
+            continue
+        item = items.setdefault(find_key(items, clean_item_name(entry["name"])), {"quantity": 0, "equipped": False})
+        item["quantity"] += qty
+        item["equipped"] = item["equipped"] or bool(entry.get("equipped"))
+    return items
+
+
 class Protagonist(Character):
     rank_title: str
-    inventory: dict[str, int] = Field(
-        default_factory=dict,
-        description='Item name to quantity, e.g. {"E-Rank Core": 2, "Rusty Sword": 1}.',
-    )
+    inventory: Annotated[dict[str, InventoryItem], WithJsonSchema(_INVENTORY_SCHEMA)] = Field(default_factory=dict)
     @field_validator("inventory", mode="before")
     @classmethod
     def parse_inventory(cls, value: Any) -> Any:
-        if isinstance(value, list):  # converts saves made before this change
-            return dict(Counter(value))
-        return value
-    @field_validator("inventory")
-    @classmethod
-    def merge_inventory(cls, value):
-        return merge_names(value, clean_item_name)
+        return _parse_inventory(value)
     
     currencies: dict[str, int] = Field(
     default_factory=dict,
@@ -156,6 +214,10 @@ class Companion(Character):
     status: Literal["Active","Unconscious", "Captured", "Corrupted", "Deceased"] = "Active"
     active_party: bool = True  # Whether the companion is currently in the active party
     rescue_deadline: str = ""   # e.g., "Day 3, 14:00" if injured or missing
+    equipped_items: list[str] = Field(
+        default_factory=list,
+        description="Names of gear this companion is wearing or wielding.",
+    )
     @field_validator("rescue_deadline", mode="before")
     @classmethod
     def none_to_empty(cls, value: Any) -> Any:
@@ -195,6 +257,7 @@ class GameState(BaseModel):
     protagonist: Protagonist
     recruited_roster: list[Companion] = Field(default_factory=list)
     quests: list[Quest] = Field(default_factory=list)
+    gear_catalog: dict[str, Gear] = Field(default_factory=dict)  # item name -> bonuses
     chronicle_log: list[str] = Field(default_factory=list)
     
 class TurnResponse(BaseModel):
@@ -206,4 +269,4 @@ class TurnResponse(BaseModel):
     mode_override: Literal["Exploration", "Combat"] | None = Field(
         default=None,
         description="Only set if the turn explicitly ends combat ('Exploration') or enters it ('Combat').",
-    )
+    )

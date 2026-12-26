@@ -7,9 +7,9 @@ import streamlit as st
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.checkpoint.memory import MemorySaver
 
-from graph import build_graph
+from graph import build_graph, run_turn
 from models import Companion, GameState, Quest
-from tools import list_saves, load_state, SAVES_DIR, _STATE_LOCK
+from tools import describe_gear, find_key, gear_bonuses, list_saves, load_state, SAVES_DIR, _STATE_LOCK
 
 # ==============================================================================
 # 1. PAGE CONFIG & HELPERS
@@ -157,7 +157,16 @@ def _reset_session(save_path: str | None = None) -> None:
 # ==============================================================================
 
 
-def _render_companion_card(comp: Companion) -> None:
+def _gear_label(state: GameState, name: str) -> str:
+    gear = state.gear_catalog.get(find_key(state.gear_catalog, name))
+    return f"{name} ({describe_gear(gear)})" if gear else name
+
+
+def _stat_metric(col, key: str, base: int, bonus: int) -> None:
+    col.metric(key, base + bonus, delta=f"{bonus:+d} gear" if bonus else None)
+
+
+def _render_companion_card(comp: Companion, state: GameState) -> None:
     icon = STATUS_ICONS.get(comp.status, "⚪")
     label = f"{icon} {comp.name} (Lv. {comp.level}) — {comp.status}"
     with st.expander(label, expanded=(comp.status == "Unconscious")):
@@ -172,12 +181,15 @@ def _render_companion_card(comp: Companion) -> None:
         st.write(f"Bond / Trust: **{comp.bond_trust}/100**")
         st.progress(_safe_ratio(comp.bond_trust, 100))
 
+        if comp.equipped_items:
+            st.caption("Equipped: " + ", ".join(_gear_label(state, n) for n in comp.equipped_items))
+
         if comp.status_effects:
             st.caption("Status: " + ", ".join(comp.status_effects))
 
         stat_cols = st.columns(5)
         for col, key in zip(stat_cols, ("STR", "AGI", "VIT", "INT", "LUK")):
-            col.metric(key, comp.stats.get(key, 10))
+            _stat_metric(col, key, comp.stats.get(key, 10), gear_bonuses(state, comp)[0][key])
 
         if comp.skills:
             st.markdown("**Skills**")
@@ -251,9 +263,9 @@ def _render_live_sheet(state: GameState, save_path: str) -> None:
         row1 = st.columns(3)
         row2 = st.columns(2)
         for col, key in zip(row1, ("STR", "AGI", "VIT")):
-            col.metric(key, p.stats.get(key, 10))
+            _stat_metric(col, key, p.stats.get(key, 10), gear_bonuses(state, p)[0][key])
         for col, key in zip(row2, ("INT", "LUK")):
-            col.metric(key, p.stats.get(key, 10))
+            _stat_metric(col, key, p.stats.get(key, 10), gear_bonuses(state, p)[0][key])
 
         
 
@@ -275,11 +287,16 @@ def _render_live_sheet(state: GameState, save_path: str) -> None:
                     st.caption(f"Trigger / Restriction: {s.restriction_or_trigger}")
                 st.divider()
 
-            with st.expander(f"Inventory ({sum(p.inventory.values())})", expanded=False):
-                if not p.inventory:
-                    st.caption("Inventory empty.")
-                for item, qty in p.inventory.items():
-                    st.markdown(f"- {item} x{qty}")
+        worn = [name for name, item in p.inventory.items() if item.equipped]
+        if worn:
+            st.markdown("**Equipped:** " + ", ".join(_gear_label(state, n) for n in worn))
+
+        with st.expander(f"Inventory ({sum(i.quantity for i in p.inventory.values())})", expanded=False):
+            if not p.inventory:
+                st.caption("Inventory empty.")
+            for name, item in p.inventory.items():
+                tag = " • *equipped*" if item.equipped else ""
+                st.markdown(f"- {name} x{item.quantity}{tag}")
 
         with st.expander("Character Profile", expanded=False):
             st.markdown(f"**Style:** {p.combat_style}")
@@ -300,12 +317,12 @@ def _render_live_sheet(state: GameState, save_path: str) -> None:
         if not active:
             st.caption("Solo run — no active companions yet.")
         for comp in active:
-            _render_companion_card(comp)
+            _render_companion_card(comp, state)
 
         if others:
             st.markdown(f"**Idle / Other Status ({len(others)})**")
             for comp in others:
-                _render_companion_card(comp)
+                _render_companion_card(comp, state)
 
     # ---- Quests Tab ----
     with quest_tab:
@@ -358,7 +375,7 @@ def _render_sidebar() -> GameState | None:
         if st.session_state.save_path:
             if col_recap.button("Recap Scene"):
                 st.session_state.queued_prompt = (
-                    "Briefly recap our current location, time, active situation, "
+                    "OOC: Briefly recap our current location, time, active situation, "
                     "and what choices lie ahead right now."
                 )
                 st.rerun()
@@ -366,7 +383,7 @@ def _render_sidebar() -> GameState | None:
         saves = list_saves()
         if saves:
             with st.expander("Load Saved Campaign", expanded=not bool(st.session_state.save_path)):
-                labels = {_format_save_label(p): p for p in saves}
+                labels = {f"{_format_save_label(p)} · {Path(p).stem}": p for p in saves}
                 selected_label = st.selectbox(
                     "Saved Chronicles",
                     options=list(labels.keys()),
@@ -453,7 +470,7 @@ def _render_sidebar() -> GameState | None:
                 _render_live_sheet(loaded_state, save_path)
             except FileNotFoundError:
                 st.warning(f"Save file missing: `{save_path}`. Returning to setup view.")
-                st.session_state.save_path = None
+                _reset_session(save_path=None)
             except Exception as exc:
                 st.error(f"Failed to load save state: {exc}")
         else:
@@ -486,14 +503,8 @@ def _execute_turn(user_text: str) -> None:
                     "configurable": {"thread_id": st.session_state.thread_id},
                     "recursion_limit": 16,
                 }
-                result = st.session_state.graph.invoke(
-                    {
-                        "messages": [HumanMessage(content=user_text)],
-                        "save_path": st.session_state.save_path,
-                        "finalized_turn": False,
-                        "sync_note": "",
-                    },
-                    config=config,
+                result = run_turn(
+                    st.session_state.graph, user_text, st.session_state.save_path, config
                 )
 
                 new_save_path = result.get("save_path")
@@ -512,7 +523,15 @@ def _execute_turn(user_text: str) -> None:
                 )
             except Exception as exc:
                 # Keep the user's message visible and avoid rerunning so the error stays on screen.
-                st.error(f"Turn failed: {exc}")
+                saved = st.session_state.graph.get_state(config).values.get("save_path")
+                if st.session_state.save_path:
+                    st.session_state.chat_history.pop()
+                    st.error(f"Turn failed and was undone: {exc}. Send your action again.")
+                elif saved:
+                    st.session_state.save_path = saved
+                    st.error(f"Your campaign was saved, but the reply failed: {exc}")
+                else:
+                    st.error(f"Turn failed: {exc}")
                 return
 
     # Rerun immediately so the live sidebar reflects new HP/MP, Clock, Mode, or newly created save.
@@ -564,4 +583,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    main()

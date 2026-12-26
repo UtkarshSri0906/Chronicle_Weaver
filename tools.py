@@ -4,7 +4,7 @@ import threading
 from pathlib import Path
 from typing import Annotated,Literal
 from langchain_core.tools import InjectedToolArg
-from models import Character, Companion, GameState, Protagonist, Quest, Skill, SubgenreKey, find_key, clean_item_name, clean_currency_name
+from models import AttackElement, Gear, Character, Companion, GameState, InventoryItem, Protagonist, Quest, Skill, SubgenreKey, find_key, clean_item_name, clean_currency_name
 
 
 # ==============================================================================
@@ -14,17 +14,28 @@ from models import Character, Companion, GameState, Protagonist, Quest, Skill, S
 SAVES_DIR = Path("saves")
 SavePathArg = Annotated[str, InjectedToolArg]
 _STATE_LOCK = threading.RLock()
+SAVE_CREATED_PREFIX = "New Chronicle initialized and saved at "
 
 
 def _safe_save_path(campaign_title: str) -> Path:
     SAVES_DIR.mkdir(parents=True, exist_ok=True)
-    clean = re.sub(r"[^a-zA-Z0-9_-]+", "_", campaign_title.strip()).strip("_")
+    clean = re.sub(r"[^\w-]+", "_", campaign_title.strip()).strip("_")
     return SAVES_DIR / f"{clean or 'chronicle_save'}.json"
 
 
-def save_state(state: GameState) -> str:
-    """Writes GameState to its deterministic JSON file and returns the path."""
-    path = _safe_save_path(state.campaign_title)
+def _new_save_path(campaign_title: str) -> Path:
+    """Picks a path for a new campaign without overwriting an existing save."""
+    base = path = _safe_save_path(campaign_title)
+    number = 2
+    while path.exists():
+        path = base.with_name(f"{base.stem}_{number}.json")
+        number += 1
+    return path
+
+
+def save_state(state: GameState, save_path: str | Path) -> str:
+    """Writes GameState back to the file it belongs to and returns the path."""
+    path = Path(save_path)
     path.write_text(state.model_dump_json(indent=2), encoding="utf-8")
     return str(path)
 
@@ -92,9 +103,45 @@ def _add_items(inventory: dict[str, int], items: dict[str, int]) -> dict[str, in
     for name, qty in items.items():
         if qty > 0:
             key = _find_item(inventory, name)
-            inventory[key] = inventory.get(key, 0) + qty
+            if key in inventory:
+                inventory[key].quantity += qty
+            else:
+                inventory[key] = InventoryItem(quantity=qty)
             added[key] = added.get(key, 0) + qty
     return added
+
+STAT_KEYS = ("STR", "AGI", "VIT", "INT", "LUK")
+
+def describe_gear(gear: Gear) -> str:
+    parts = [f"{getattr(gear, k):+d} {k}" for k in STAT_KEYS if getattr(gear, k)]
+    parts += [f"{b.percent:+d}% {b.element} damage" for b in gear.damage_bonuses]
+    return ", ".join(parts) or "no bonuses"
+
+def gear_bonuses(state: GameState, char: Character) -> tuple[dict[str, int], dict[str, int]]:
+    """Sums stat and damage-% bonuses of everything a character has equipped."""
+    if isinstance(char, Protagonist):
+        worn = [name for name, item in char.inventory.items() if item.equipped]
+    else:
+        worn = char.equipped_items
+    stats = dict.fromkeys(STAT_KEYS, 0)
+    damage: dict[str, int] = {}
+    for key in {find_key(state.gear_catalog, name) for name in worn}:  # duplicates count once
+        gear = state.gear_catalog.get(key)
+        if gear:
+            for stat in STAT_KEYS:
+                stats[stat] += getattr(gear, stat)
+            for bonus in gear.damage_bonuses:
+                damage[bonus.element] = damage.get(bonus.element, 0) + bonus.percent
+    return stats, damage
+
+def _register_gear(state: GameState, gear: list[Gear] | None) -> list[str]:
+    """Records (or replaces) the bonuses for each named item."""
+    noted = []
+    for piece in gear or []:
+        key = find_key(state.gear_catalog, clean_item_name(piece.name))
+        state.gear_catalog[key] = piece.model_copy(update={"name": key})
+        noted.append(f"{key}: {describe_gear(piece)}")
+    return noted
 
 # ==============================================================================
 # 2. SETUP TOOL (Fired Automatically Upon Step 1B Lock-In)
@@ -109,6 +156,7 @@ def initialize_campaign_save(
     protagonist: Protagonist,
     starting_day: int = 1,
     starting_time_hhmm: str = "08:30",
+    gear: list[Gear] | None = None,
 ) -> str:
     """
     Creates the initial JSON save file ONLY after Step 1B is explicitly confirmed by the player.
@@ -116,6 +164,8 @@ def initialize_campaign_save(
     - Before calling, you must ask for character profile details AND recommend 3-4 tailored
     starting/signature ('cheat') skills (showing Active/Passive, level, mp_cost, and
     restriction_or_trigger), then wait for the player's approval in a separate reply.
+    - List starting gear in protagonist.inventory with equipped=true for anything worn.
+    - Describe any item that grants bonuses in `gear`.
     - Never invent or auto-pick the player's starting skills without confirmation.
     - Format protagonist.currencies as a JSON dict mapping name to int, e.g. {"Copper Coins": 12}.
     """
@@ -136,8 +186,10 @@ def initialize_campaign_save(
         ],
     )
 
-    filepath = save_state(state)
-    return f"New Chronicle initialized and saved at {filepath}"
+    _register_gear(state, gear)
+    with _STATE_LOCK:
+        filepath = save_state(state, _new_save_path(campaign_title))
+    return f"{SAVE_CREATED_PREFIX}{filepath}"
 
 
 # ==============================================================================
@@ -186,7 +238,7 @@ def advance_time(save_path: SavePathArg, minutes: int) -> str:
                         f"to resolve as Deceased, Captured, or Corrupted."
                     )
 
-        save_state(state)
+        save_state(state, save_path)
         base_msg = f"Clock advanced to Day {state.day}, {state.time_hhmm}."
         return f"{base_msg} Alerts: {' | '.join(alerts)}" if alerts else base_msg
 
@@ -221,7 +273,7 @@ def update_scene_state(
             state.chronicle_log.append(stamped)
             changes.append("Logged chronicle beat")
 
-        save_state(state)
+        save_state(state, save_path)
         return "; ".join(changes) if changes else "No scene changes applied."
 
 
@@ -242,7 +294,7 @@ def tick_status_effects(save_path: str) -> str:
                     del char.effect_rounds[name]
                     char.status_effects = [e for e in char.status_effects if e.lower() != name]
                     expired.append(f"{char.name}: {name}")
-        save_state(state)
+        save_state(state, save_path)
         return f"Expired: {expired}" if expired else "No effects expired."
 
 def update_character_vitals(
@@ -264,6 +316,7 @@ def update_character_vitals(
       (e.g., coating a sword before a fight, channeling mana, magic light).
     - Sign rule: SPENDING/DAMAGE uses negative values (mp_delta=-5, hp_delta=-10);
       healing/restoration uses positive values (mp_delta=5).
+    Never use stat_changes for gear: equipped bonuses apply automatically.
     Automatically opens a 1-2 hour rescue window if a companion drops to 0 HP.
     """
     
@@ -350,7 +403,7 @@ def update_character_vitals(
             span = f" for {duration_rounds} round(s)" if duration_rounds else " until cured"
             notes.append(f"Added effects: {add_status_effects}{span}")
 
-        save_state(state)
+        save_state(state, save_path)
         return f"{char.name} updated — " + " | ".join(notes) if notes else f"{char.name} unchanged."
 
 
@@ -383,12 +436,12 @@ def manage_skill(
                 if updated.category == "Passive":
                     updated.mp_cost = 0
                 char.skills[idx] = updated
-                save_state(state)
+                save_state(state, save_path)
                 return (f"Updated skill '{updated.name}' (Lv. {updated.level}, "
                         f"{updated.category}, {updated.mp_cost} MP) on {char.name}.")
         
         char.skills.append(skill)
-        save_state(state)
+        save_state(state, save_path)
         return f"Added new {skill.category} skill '{skill.name}' ({skill.mp_cost} MP) to {char.name}."
 
 
@@ -398,10 +451,13 @@ def manage_inventory_and_currency(
     remove_items: dict[str, int] | None = None,
     currency_deltas: dict[str, int] | None = None,
     new_rank_title: str | None = None,
+    gear: list[Gear] | None = None,
 ) -> str:
     """
     Adds/removes non-currency items from the protagonist's inventory, updates currencies
     (preventing negative balances), or updates the protagonist's rank_title.
+    Pass `gear` for any item that grants bonuses (loot, rewards, enchantments, upgrades);
+    passing an item again replaces its bonuses.
     add_items/remove_items map item name to quantity, e.g. add_items={"E-Rank Core": 2}.
     Do NOT pass coins, money, or currencies in add_items—record them only in currency_deltas.
     Always call this for ANY currency gain or loss—including Constellation coin
@@ -417,18 +473,22 @@ def manage_inventory_and_currency(
             added = _add_items(p.inventory, add_items)
             notes.append(f"Added items: {added}" if added else "No items added.")
 
+        noted = _register_gear(state, gear)
+        if noted:
+            notes.append(f"Gear bonuses set: {noted}")
+
         if remove_items:
             removed, missing = {}, []
             for item, qty in remove_items.items():
                 if qty <= 0:
                     continue
                 key = _find_item(p.inventory, item)
-                have = p.inventory.get(key, 0)
+                have = p.inventory[key].quantity if key in p.inventory else 0
                 if have < qty:
                     missing.append(f"{item} (have {have}, need {qty})")
                     continue
-                p.inventory[key] = have - qty
-                if p.inventory[key] == 0:
+                p.inventory[key].quantity = have - qty
+                if p.inventory[key].quantity == 0:
                     del p.inventory[key]
                 removed[key] = qty
             if removed:
@@ -449,7 +509,7 @@ def manage_inventory_and_currency(
             p.rank_title = new_rank_title
             notes.append(f"Rank/Title -> {new_rank_title}")
 
-        save_state(state)
+        save_state(state, save_path)
         return " | ".join(notes) if notes else "No inventory or currency changes."
 
 def apply_currency_deltas_to_save(save_path: str, currency_deltas: dict[str, int]) -> str:
@@ -471,17 +531,74 @@ def apply_currency_deltas_to_save(save_path: str, currency_deltas: dict[str, int
             applied = True
         if not applied:
             return ""
-        save_state(state)
+        save_state(state, save_path)
         return f"Currencies: {currencies}"
+
+def manage_equipment(
+    save_path: SavePathArg,
+    target_name: str,
+    equip_items: list[str] | None = None,
+    unequip_items: list[str] | None = None,
+) -> str:
+    """
+    Equips or unequips gear. Call this whenever a party member puts on, draws, swaps or removes gear.
+    - Protagonist: the item must already be in inventory; this sets its equipped flag.
+    - Companion: equipping moves one from the protagonist's inventory into the companion's
+      equipped_items; unequipping returns it to the protagonist's inventory.
+    """
+    with _STATE_LOCK:
+        state = load_state(save_path)
+        char = _find_character(state, target_name)
+        if not char:
+            return f"Character '{target_name}' not found."
+        inventory = state.protagonist.inventory
+        notes: list[str] = []
+
+        # Unequip first so a swap frees the old piece before the new one goes on
+        for name in unequip_items or []:
+            if isinstance(char, Protagonist):
+                key = _find_item(inventory, name)
+                if key in inventory and inventory[key].equipped:
+                    inventory[key].equipped = False
+                    notes.append(f"unequipped {key}")
+                    continue
+            else:
+                wanted = clean_item_name(name)
+                key = next((g for g in char.equipped_items if find_key({g: 1}, wanted) == g), None)
+                if key:
+                    char.equipped_items.remove(key)
+                    _add_items(inventory, {key: 1})
+                    notes.append(f"unequipped {key} (returned to inventory)")
+                    continue
+            notes.append(f"skipped {name}: not equipped")
+
+        for name in equip_items or []:
+            key = _find_item(inventory, name)
+            if key not in inventory:
+                notes.append(f"skipped {name}: not in inventory")
+                continue
+            if isinstance(char, Protagonist):
+                inventory[key].equipped = True
+            else:
+                inventory[key].quantity -= 1
+                if inventory[key].quantity == 0:
+                    del inventory[key]
+                char.equipped_items.append(key)
+            notes.append(f"equipped {key}")
+
+        save_state(state, save_path)
+        return f"{char.name}: " + ("; ".join(notes) or "no equipment changes.")
+
 
 # ==============================================================================
 # 5. PARTY, ROSTER & QUEST TOOLS
 # ==============================================================================
 
-def recruit_companion(save_path: SavePathArg, companion: Companion) -> str:
+def recruit_companion(save_path: SavePathArg, companion: Companion, gear: list[Gear] | None = None) -> str:
     """
     Adds a new Companion to recruited_roster. Enforces 0 MP on their Passive skills
     and automatically benches them (active_party=False) if 4 active slots are already full.
+    Put any gear they arrive with in equipped_items, and describe any bonuses in `gear`.
     """
     with _STATE_LOCK:
         state = load_state(save_path)
@@ -496,7 +613,8 @@ def recruit_companion(save_path: SavePathArg, companion: Companion) -> str:
             companion.active_party = False
             benched_note = " (Active party full at 4/4 — placed in idle roster.)"
         state.recruited_roster.append(companion)
-        save_state(state)
+        _register_gear(state, gear)
+        save_state(state, save_path)
         return f"Recruited {companion.name} (Lv. {companion.level}).{benched_note}"
 
 
@@ -542,7 +660,7 @@ def update_companion_status(
         if rescue_deadline is not None:
             comp.rescue_deadline = rescue_deadline
 
-        save_state(state)
+        save_state(state, save_path)
         return (
             f"{comp.name} updated — Status: {comp.status} | Active Party: {comp.active_party} "
             f"| Bond: {comp.bond_trust}/100 | Rescue Deadline: {comp.rescue_deadline}"
@@ -580,7 +698,7 @@ def manage_quest(
                 return f"Quest '{quest.title}' already exists."
             quest.status = "Active"
             state.quests.append(quest)
-            save_state(state)
+            save_state(state, save_path)
             return f"Added {quest.category} Quest: '{quest.title}' (Deadline: {quest.deadline or 'None'})."
 
         # action == "update"
@@ -617,7 +735,7 @@ def manage_quest(
         if deadline is not None:
             existing.deadline = deadline
 
-        save_state(state)
+        save_state(state, save_path)
         if existing.status == "Completed" and not reward_note:
             reward_note = (
                 f" | Listed Rewards: {existing.currency_rewards}, "
@@ -663,6 +781,7 @@ def roll_combat_action(
     attacker_luk_override: int = 10,
     target_defense: int = 5,
     elemental_multiplier: float = 1.0,
+    element: AttackElement = "physical",
 ) -> str:
     """
     Deterministically resolves one attack or skill in combat.
@@ -670,6 +789,8 @@ def roll_combat_action(
     - attacker_name: Exact protagonist/companion name or enemy name (never omit).
     - target_name: Exact target name (never omit).
     - base_power: Positive integer skill/attack power (never omit).
+    - element: the attack's damage type. Equipped gear bonuses are added automatically, so never
+      include them in base_power or elemental_multiplier (that is for target weakness/resistance).
     - Deducts MP if attacker is a party member using an Active skill (+ extra_mp_cost).
     - Calculates crit chance from base LUK + tactical_conditions.
     - Applies HP damage automatically if target is the protagonist or a companion.
@@ -684,9 +805,19 @@ def roll_combat_action(
         target = _find_character(state, target_name)
 
         mp_note = ""
+        gear_note = ""
+        gear_mult = 1.0
         if attacker:
-            stat_val = attacker.stats.get(stat_used, 10)
-            luk_val = attacker.stats.get("LUK", 10)
+            bonus, damage = gear_bonuses(state, attacker)
+            stat_val = attacker.stats.get(stat_used, 10) + bonus[stat_used]
+            luk_val = attacker.stats.get("LUK", 10) + bonus["LUK"]
+            pct = damage.get("all", 0) + damage.get(element, 0)
+            gear_mult = max(0.0, 1 + pct / 100)
+            applied = [f"{bonus[k]:+d} {k}" for k in (stat_used, "LUK") if bonus[k]]
+            if pct:
+                applied.append(f"{pct:+d}% {element} damage")
+            if applied:
+                gear_note = f" | Gear: {', '.join(applied)}"
 
             extra_cost = max(0, extra_mp_cost)
             skill_cost = 0
@@ -732,7 +863,7 @@ def roll_combat_action(
         is_crit = random.random() < total_crit_chance
         crit_mult = 1.5 if is_crit else 1.0
 
-        raw_damage = (base_power + (stat_val * 1.5) - target_defense) * elemental_multiplier * crit_mult * variance
+        raw_damage = (base_power + (stat_val * 1.5) - target_defense) * elemental_multiplier * crit_mult * variance * gear_mult
         final_damage = max(1, int(round(raw_damage)))
 
         target_note = ""
@@ -748,7 +879,16 @@ def roll_combat_action(
             elif isinstance(target, Protagonist) and target.hp == 0:
                 target_note += (f" (PROTAGONIST AT 0 HP! Resolve defeat or respawn at '{state.last_safe_checkpoint}'.)")
 
-        save_state(state)
+        unpaid = not attacker and bool(skill_name or extra_mp_cost)
+        if not target:
+            target_note = f" | '{target_name}' is untracked (enemy): no HP changed."
+        if unpaid:
+            target_note += f" | '{attacker_name}' is untracked: no MP deducted."
+        if not target or unpaid:
+            party = ", ".join([state.protagonist.name, *(c.name for c in state.recruited_roster)])
+            target_note += f" If you meant a party member ({party}), fix it with update_character_vitals; do not roll again."
+
+        save_state(state, save_path)
 
         crit_tag = " [CRITICAL HIT!]" if is_crit else ""
         skill_tag = f" using '{skill_name}'" if skill_name else ""
@@ -756,7 +896,7 @@ def roll_combat_action(
         return (
             f"[Combat Roll] {attacker_name} attacks {target_name}{skill_tag}{mp_note} -> "
             f"{final_damage} DMG{crit_tag} "
-            f"(Crit Chance: {int(round(total_crit_chance * 100))}%{tactics_note}).{target_note}{mode_note}"
+            f"(Crit Chance: {int(round(total_crit_chance * 100))}%{tactics_note}).{target_note}{gear_note}{mode_note}"
         )
 
 def roll_stat_check(
@@ -784,7 +924,8 @@ def roll_stat_check(
             return f"Character '{target_name}' not found."
 
         dc = max(1, dc)
-        stat_val = char.stats.get(stat_used, 10)
+        gear_stat = gear_bonuses(state, char)[0][stat_used]
+        stat_val = char.stats.get(stat_used, 10) + gear_stat
         stat_mod = stat_val // 2
 
         # Skill bonus aligned to Skill.level (0 = Unique/Unlevelable -> +10)
@@ -835,7 +976,7 @@ def roll_stat_check(
             outcome = "NEAR Success (Success at a Cost)"
 
         stat_sign = "+" if stat_mod >= 0 else "-"
-        stat_part = f" {stat_sign} {abs(stat_mod)} ({stat_used})"
+        stat_part = f" {stat_sign} {abs(stat_mod)} ({stat_used}{f' {stat_val}, gear {gear_stat:+d}' if gear_stat else ''})"
 
         ctx_part = ""
         if context_bonus != 0:
@@ -863,9 +1004,10 @@ GAMEPLAY_TOOLS = [
     update_character_vitals,
     manage_skill,
     manage_inventory_and_currency,
+    manage_equipment,
     recruit_companion,
     update_companion_status,
     manage_quest,
     roll_combat_action,
     roll_stat_check,
-]
+]

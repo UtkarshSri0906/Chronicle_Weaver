@@ -1,5 +1,7 @@
+from pathlib import Path
 from typing import Annotated, Literal, TypedDict
-from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemMessage, ToolMessage
+from uuid import uuid4
+from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, RemoveMessage, SystemMessage, ToolMessage
 from langchain_core.tools import StructuredTool
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
@@ -10,7 +12,7 @@ from tools import (
     GAMEPLAY_TOOLS,
     SETUP_TOOLS,
     _STATE_LOCK,
-    _safe_save_path,
+    SAVE_CREATED_PREFIX,
     apply_currency_deltas_to_save,
     load_state,
     save_state,
@@ -160,7 +162,7 @@ def custom_tool_node(state: AgentState) -> dict:
 
             # Switch phase from Setup -> Gameplay immediately after Step 1B save succeeds
             if name == "initialize_campaign_save":
-                current_save_path = str(_safe_save_path(args["campaign_title"]))
+                current_save_path = content.removeprefix(SAVE_CREATED_PREFIX)
         except Exception as exc:
             hint = ""
             if name == "initialize_campaign_save":
@@ -227,9 +229,13 @@ def finalize_turn_node(state: AgentState) -> dict:
         HumanMessage(content=request),
     ]
 
-    parsed: TurnResponse = get_structured_turn_llm(TurnResponse).invoke(prompt_messages)
-
     sync_notes: list[str] = []
+    try:
+        parsed = get_structured_turn_llm(TurnResponse).invoke(prompt_messages) or TurnResponse()
+    except Exception as exc:
+        # The GM already replied, so keep that reply and skip only the extra bookkeeping
+        parsed = TurnResponse()
+        sync_notes.append(f"Bookkeeping skipped: {exc}")
 
     if save_path:
         if parsed.currency_deltas and not already_used_currency_tool:
@@ -242,7 +248,7 @@ def finalize_turn_node(state: AgentState) -> dict:
                 game_state = load_state(save_path)
                 if game_state.mode != parsed.mode_override:
                     game_state.mode = parsed.mode_override
-                    save_state(game_state)
+                    save_state(game_state, save_path)
                     sync_notes.append(f"Mode -> {parsed.mode_override}")
 
         if _turn_counts_as_round(messages, load_state(save_path).mode):
@@ -299,4 +305,32 @@ def build_graph(checkpointer=None):
     workflow.add_edge("tools", "gm")
     workflow.add_edge("finalize", END)
 
-    return workflow.compile(checkpointer=checkpointer)
+    return workflow.compile(checkpointer=checkpointer)
+
+def run_turn(graph, user_text: str, save_path: str | None, config: dict) -> dict:
+    """Runs one player turn. If it fails, undoes its changes to the save and chat memory."""
+    before = graph.get_state(config).values
+    turn_input = {
+        "messages": [HumanMessage(content=user_text, id=str(uuid4()))],
+        "finalized_turn": False,
+        "sync_note": "",
+    }
+    if save_path:  # never overwrite a remembered save_path with None
+        turn_input["save_path"] = save_path
+    path = save_path or before.get("save_path")
+    snapshot = Path(path).read_bytes() if path and Path(path).exists() else None
+    try:
+        return graph.invoke(turn_input, config=config)
+    except Exception:
+        if snapshot is not None:
+            with _STATE_LOCK:
+                Path(path).write_bytes(snapshot)
+            old_ids = {m.id for m in before.get("messages", [])}
+            added = [
+                RemoveMessage(id=m.id)
+                for m in graph.get_state(config).values.get("messages", [])
+                if m.id not in old_ids
+            ]
+            if added:
+                graph.update_state(config, {"messages": added}, as_node="finalize")
+        raise

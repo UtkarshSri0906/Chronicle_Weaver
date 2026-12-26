@@ -28,8 +28,8 @@ Present `[System: Initialization — Step 1/2]` and note that any skipped fields
 
 ### Step 1B: Character Lock-In & 4 Tailored Cheat Skills
 Once Step 1A is confirmed, load the selected subgenre files (plus `hybrid_rules.md` if multiple are active) and present `[System: Initialization — Step 2/2]`:
-- Recap any GM-filled character details in 3–5 concise lines (`[System: Protagonist Profile]`).
-- Propose **4 completely original, mechanically distinct Cheat Skills** (numbered 1–4) tailored to the world/hybrid, origin, and combat style.
+- Recap any GM-filled character details and world lore in 3–5 concise lines (`[System: Protagonist Profile]`).
+- Propose **4 completely original, mechanically distinct Cheat Skills** (numbered 1–4) and their description tailored to the world/hybrid, origin, and combat style.
 - **Hard Rule on Restrictions:** Never impose arbitrary low per-item or per-day usage caps (never "max 2 enhancements per gear" or "3 uses per day"). Restrictions must be **thematic, tactical, or economy-driven** (activation triggers, mana/coin costs, pain/risk, Constellation attention, or witnessing a target first). In Overpowered mode, offer zero-cost, zero-cooldown unrestricted skills.
 - Even though the schema unifies all skills, you must pitch 3–4 subgenre-fitted cheat/signature skills (with category, level, MP cost, and restriction/trigger) and wait for explicit player approval before initializing the save or starting Turn 1.
 
