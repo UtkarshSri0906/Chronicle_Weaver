@@ -4,7 +4,7 @@ import threading
 from pathlib import Path
 from typing import Annotated,Literal
 from langchain_core.tools import InjectedToolArg
-from models import Character, Companion, GameState, Protagonist, Quest, Skill, SubgenreKey
+from models import Character, Companion, GameState, Protagonist, Quest, Skill, SubgenreKey, find_key, clean_item_name, clean_currency_name
 
 
 # ==============================================================================
@@ -82,6 +82,19 @@ def _find_character(state: GameState, target_name: str) -> Character | None:
             return comp
     return None
 
+def _find_item(inventory: dict[str, int], name: str) -> str:
+    """Returns the existing item name (ignoring case), or the new name trimmed."""
+    return find_key(inventory, clean_item_name(name))
+
+def _add_items(inventory: dict[str, int], items: dict[str, int]) -> dict[str, int]:
+    """Stacks items into the inventory and returns what was added."""
+    added: dict[str, int] = {}
+    for name, qty in items.items():
+        if qty > 0:
+            key = _find_item(inventory, name)
+            inventory[key] = inventory.get(key, 0) + qty
+            added[key] = added.get(key, 0) + qty
+    return added
 
 # ==============================================================================
 # 2. SETUP TOOL (Fired Automatically Upon Step 1B Lock-In)
@@ -156,7 +169,7 @@ def advance_time(save_path: SavePathArg, minutes: int) -> str:
                             f"Support Mission ready for return: '{quest.title}' "
                             f"(Assigned: {', '.join(quest.assigned_members) or 'None'}). "
                             f" Call manage_quest(action='update', title='{quest.title}', status='Completed') once resolved."
-                            f" Also call manage_inventory_and_currency(currency_deltas=...) for any coins/rewards granted."
+                            f" Completing it pays the listed rewards automatically."
                         )
                     else:
                         alerts.append(f"Quest deadline reached/expired: '{quest.title}'."
@@ -216,6 +229,22 @@ def update_scene_state(
 # 4. CHARACTER VITALS, STATS, SKILLS & INVENTORY TOOLS
 # ==============================================================================
 
+
+def tick_status_effects(save_path: str) -> str:
+    """Run by the graph once per round. An effect with duration_rounds=1 lasts through the next round."""
+    with _STATE_LOCK:
+        state = load_state(save_path)
+        expired = []
+        for char in [state.protagonist, *state.recruited_roster]:
+            for name in list(char.effect_rounds):
+                char.effect_rounds[name] -= 1
+                if char.effect_rounds[name] < 0:
+                    del char.effect_rounds[name]
+                    char.status_effects = [e for e in char.status_effects if e.lower() != name]
+                    expired.append(f"{char.name}: {name}")
+        save_state(state)
+        return f"Expired: {expired}" if expired else "No effects expired."
+
 def update_character_vitals(
     save_path: SavePathArg,
     target_name: str,
@@ -226,6 +255,7 @@ def update_character_vitals(
     add_status_effects: list[str] | None = None,
     remove_status_effects: list[str] | None = None,
     rescue_window_minutes: int = 90,
+    duration_rounds: int | None = None,
 ) -> str:
     """
     Modifies HP, MP, XP (with auto level-up), core stats (STR/AGI/VIT/INT/LUK),
@@ -265,7 +295,7 @@ def update_character_vitals(
                 notes.append(f"UNCONSCIOUS! Rescue deadline: {char.rescue_deadline}")
             elif char.hp > 0 and char.status == "Unconscious":
                 char.status = "Active"
-                char.rescue_deadline = None
+                char.rescue_deadline = ""
                 notes.append("Stabilized and back to Active")
         elif isinstance(char, Protagonist) and char.hp == 0:
             notes.append(
@@ -301,14 +331,24 @@ def update_character_vitals(
             notes.append(f"Stats updated: {stat_changes}")
 
         # Buffs / Debuffs
-        if add_status_effects:
-            for effect in add_status_effects:
-                if effect not in char.status_effects:
-                    char.status_effects.append(effect)
         if remove_status_effects:
-            char.status_effects = [
-                e for e in char.status_effects if e not in remove_status_effects
-            ]
+            drop = {e.lower() for e in remove_status_effects}
+            removed = [e for e in char.status_effects if e.lower() in drop]
+            if removed:
+                notes.append(f"Removed effects: {removed}")
+            char.status_effects = [e for e in char.status_effects if e.lower() not in drop]
+            for name in drop:
+                char.effect_rounds.pop(name, None)
+        for effect in add_status_effects or []:
+            if effect.lower() not in {e.lower() for e in char.status_effects}:
+                char.status_effects.append(effect)
+            if duration_rounds:
+                char.effect_rounds[effect.lower()] = duration_rounds
+            else:
+                char.effect_rounds.pop(effect.lower(), None)
+        if add_status_effects:
+            span = f" for {duration_rounds} round(s)" if duration_rounds else " until cured"
+            notes.append(f"Added effects: {add_status_effects}{span}")
 
         save_state(state)
         return f"{char.name} updated — " + " | ".join(notes) if notes else f"{char.name} unchanged."
@@ -335,12 +375,18 @@ def manage_skill(
 
         for idx, existing in enumerate(char.skills):
             if existing.name.lower() == skill.name.lower():
+                # Copy only fields the model actually sent; level changes only via level_delta
+                changes = skill.model_dump(exclude_unset=True, exclude={"name", "level"})
+                updated = existing.model_copy(update=changes)
                 if level_delta and existing.level > 0:
-                    skill.level = max(1, existing.level + level_delta)
-                char.skills[idx] = skill
+                    updated.level = max(1, existing.level + level_delta)
+                if updated.category == "Passive":
+                    updated.mp_cost = 0
+                char.skills[idx] = updated
                 save_state(state)
-                return f"Updated skill '{skill.name}' (Lv. {skill.level}, {skill.category}, {skill.mp_cost} MP) on {char.name}."
-
+                return (f"Updated skill '{updated.name}' (Lv. {updated.level}, "
+                        f"{updated.category}, {updated.mp_cost} MP) on {char.name}.")
+        
         char.skills.append(skill)
         save_state(state)
         return f"Added new {skill.category} skill '{skill.name}' ({skill.mp_cost} MP) to {char.name}."
@@ -348,14 +394,15 @@ def manage_skill(
 
 def manage_inventory_and_currency(
     save_path: SavePathArg,
-    add_items: list[str] | None = None,
-    remove_items: list[str] | None = None,
+    add_items: dict[str, int] | None = None,
+    remove_items: dict[str, int] | None = None,
     currency_deltas: dict[str, int] | None = None,
     new_rank_title: str | None = None,
 ) -> str:
     """
     Adds/removes non-currency items from the protagonist's inventory, updates currencies
     (preventing negative balances), or updates the protagonist's rank_title.
+    add_items/remove_items map item name to quantity, e.g. add_items={"E-Rank Core": 2}.
     Do NOT pass coins, money, or currencies in add_items—record them only in currency_deltas.
     Always call this for ANY currency gain or loss—including Constellation coin
     donations, quest payouts, NPC tips/bribes, market sales, or looted purses.
@@ -367,24 +414,31 @@ def manage_inventory_and_currency(
         notes: list[str] = []
 
         if add_items:
-            p.inventory.extend(add_items)
-            notes.append(f"Added items: {add_items}")
+            added = _add_items(p.inventory, add_items)
+            notes.append(f"Added items: {added}" if added else "No items added.")
 
         if remove_items:
-            removed, missing = [], []
-            for item in remove_items:
-                if item in p.inventory:
-                    p.inventory.remove(item)
-                    removed.append(item)
-                else:
-                    missing.append(item)
+            removed, missing = {}, []
+            for item, qty in remove_items.items():
+                if qty <= 0:
+                    continue
+                key = _find_item(p.inventory, item)
+                have = p.inventory.get(key, 0)
+                if have < qty:
+                    missing.append(f"{item} (have {have}, need {qty})")
+                    continue
+                p.inventory[key] = have - qty
+                if p.inventory[key] == 0:
+                    del p.inventory[key]
+                removed[key] = qty
             if removed:
                 notes.append(f"Removed items: {removed}")
             if missing:
                 notes.append(f"Not found in inventory: {missing}")
 
         if currency_deltas:
-            for currency, delta in currency_deltas.items():
+            for raw, delta in currency_deltas.items():
+                currency = find_key(p.currencies, clean_currency_name(raw))
                 current = p.currencies.get(currency, 0)
                 if current + delta < 0:
                     return f"Insufficient {currency}: have {current}, tried to spend {abs(delta)}."
@@ -399,31 +453,27 @@ def manage_inventory_and_currency(
         return " | ".join(notes) if notes else "No inventory or currency changes."
 
 def apply_currency_deltas_to_save(save_path: str, currency_deltas: dict[str, int]) -> str:
-    """Applies canonicalized currency deltas under _STATE_LOCK; skips negative-floor errors."""
+    """Applies currency deltas under _STATE_LOCK; skips any that would go below zero."""
     if not currency_deltas:
         return ""
     with _STATE_LOCK:
         state = load_state(save_path)
-        p = state.protagonist
-        applied: dict[str, int] = {}
-        for raw_currency, delta in currency_deltas.items():
+        currencies = state.protagonist.currencies
+        applied = False
+        for raw, delta in currency_deltas.items():
             if not isinstance(delta, int) or delta == 0:
                 continue
-            clean_key = re.sub(r"[^a-zA-Z\s]+", " ", str(raw_currency)).strip()
-            clean_key = " ".join(clean_key.split()).title()
-            existing_key = next(
-                (k for k in p.currencies if k.lower() == clean_key.lower()),
-                clean_key,
-            )
-            current = p.currencies.get(existing_key, 0)
+            name = find_key(currencies, clean_currency_name(raw))
+            current = currencies.get(name, 0)
             if current + delta < 0:
                 continue
-            p.currencies[existing_key] = current + delta
-            applied[existing_key] = delta
-        if applied:
-            save_state(state)
-            return f"Currencies: {p.currencies}"
-        return ""
+            currencies[name] = current + delta
+            applied = True
+        if not applied:
+            return ""
+        save_state(state)
+        return f"Currencies: {currencies}"
+
 # ==============================================================================
 # 5. PARTY, ROSTER & QUEST TOOLS
 # ==============================================================================
@@ -487,7 +537,7 @@ def update_companion_status(
             if status != "Active":
                 comp.active_party = False
             if status in ("Active", "Deceased"):
-                comp.rescue_deadline = None
+                comp.rescue_deadline = ""
 
         if rescue_deadline is not None:
             comp.rescue_deadline = rescue_deadline
@@ -513,7 +563,8 @@ def manage_quest(
     Adds a new Main/Side/Support Quest or updates an existing quest's status,
     objectives, assigned roster members, or deadline.
     - For action="add": put `title` INSIDE `quest` (e.g., quest={"title": "...",
-      "category": "Side", "description": "...", "objectives": [...], "rewards": {...}}).
+      "category": "Side", "description": "...", "objectives": [...],
+      "currency_rewards": {money}, "item_rewards": {items}}).
       Do NOT pass top-level `title` when adding.
     - For action="update": pass top-level `title` (exact existing quest title) plus
       only the fields changing (`status`, `objectives`, `assigned_members`, `deadline`).
@@ -527,6 +578,7 @@ def manage_quest(
                 return "Must provide a Quest object when action='add'."
             if any(q.title.lower() == quest.title.lower() for q in state.quests):
                 return f"Quest '{quest.title}' already exists."
+            quest.status = "Active"
             state.quests.append(quest)
             save_state(state)
             return f"Added {quest.category} Quest: '{quest.title}' (Deadline: {quest.deadline or 'None'})."
@@ -535,23 +587,29 @@ def manage_quest(
         lookup = (title or (quest.title if quest else "")).strip().lower()
         existing = next((q for q in state.quests if q.title.lower() == lookup), None)
         if not existing:
-            return f"Quest '{title}' not found."
-         
-        previous_status = existing.status
-        reward_note = ""
+            return f"Quest '{title or lookup}' not found."
 
+        previous_status = existing.status
+        if previous_status == "Completed" and status and status != "Completed":
+            return f"Quest '{existing.title}' is already completed and paid; status unchanged."
+
+        reward_note = ""
         if status:
             existing.status = status
-            if status == "Completed" and previous_status != "Completed" and existing.rewards:
+            if status == "Completed" and previous_status != "Completed":
+                currencies = state.protagonist.currencies
                 granted: dict[str, int] = {}
-                for key, amount in existing.rewards.items():
-                    if isinstance(amount, int) and amount > 0:
-                        state.protagonist.currencies[key] = (
-                            state.protagonist.currencies.get(key, 0) + amount
-                        )
-                        granted[key] = amount
+                for raw, amount in existing.currency_rewards.items():
+                    if amount > 0:
+                        name = find_key(currencies, clean_currency_name(raw))
+                        currencies[name] = currencies.get(name, 0) + amount
+                        granted[name] = granted.get(name, 0) + amount
                 if granted:
-                    reward_note += f" | Credited currencies: {granted}"
+                    reward_note += f" | Credited currencies: {granted} (already paid, do NOT add again)"
+                added = _add_items(state.protagonist.inventory, existing.item_rewards)
+                if added:
+                    reward_note += f" | Added items: {added} (already given, do NOT add again)"
+
         if objectives is not None:
             existing.objectives = objectives
         if assigned_members is not None:
@@ -561,9 +619,11 @@ def manage_quest(
 
         save_state(state)
         if existing.status == "Completed" and not reward_note:
-            reward_note = f" | Listed Rewards: {existing.rewards}"
+            reward_note = (
+                f" | Listed Rewards: {existing.currency_rewards}, "
+                f"items: {existing.item_rewards} (already paid, do NOT add again)"
+            )
         return f"Quest '{existing.title}' updated -> Status: {existing.status}{reward_note}"
-
 
 # ==============================================================================
 # 6. DETERMINISTIC COMBAT TOOL
@@ -727,7 +787,7 @@ def roll_stat_check(
         stat_val = char.stats.get(stat_used, 10)
         stat_mod = stat_val // 2
 
-        # Skill bonus aligned to Skill.level (0 = Unique/Unlevelable -> +6)
+        # Skill bonus aligned to Skill.level (0 = Unique/Unlevelable -> +10)
         skill_bonus = 0
         skill_note = ""
         if skill_name and skill_name.strip().lower() != "none":

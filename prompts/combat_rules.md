@@ -31,6 +31,7 @@ Inject this module ONLY when `GameState.mode == "Combat"`. When a fight begins, 
   - **Non-attack MP use in combat** (e.g., prep, coating a weapon before swinging, barrier upkeep, utility channeling): Call `update_character_vitals(target_name=..., mp_delta=-X)` (**negative** integer).
   - **Named Active skill used via `roll_combat_action`:** Leave `extra_mp_cost=0` unless stacking bonus mana on top—the tool already deducts the skill's `mp_cost` automatically.
   - **Restoring MP** (potions, meditation, items): Call `update_character_vitals(target_name=..., mp_delta=X)` (**positive** integer).
+7. **Status Effect Duration:** Whenever you add a temporary status effect with `update_character_vitals`, you MUST pass `duration_rounds` (e.g., `add_status_effects=["stunned"], duration_rounds=1`). A value of 1 lasts through the next round. Omit it only for effects that stay until cured. Never remove an expired effect yourself or narrate it as active once it is gone from the game state; the engine handles expiry.
 
 ---
 
@@ -58,7 +59,7 @@ Before applying a hostile status effect or arena hazard to the protagonist or a 
   - **`INT` Save:** Fear, Charm, Confusion, Illusions, Mental Pressure.
   - **`AGI` Save:** AoE blasts, falling debris, ground traps, breath attacks.
   - **`LUK` Save:** Curses, freak battlefield hazards, instant-crit perils.
-  - **Outcome Sync:** On `FAILURE` (or `NEAR MISS` if appropriate), commit the debuff via `update_character_vitals(target_name=..., add_status_effects=[...])`. Use exact names (`"stunned", "paralyzed", "frozen", "immobilized", "asleep"`) for incapacitation so `roll_combat_action` auto-detects them. On `SUCCESS` / `CRITICAL SUCCESS`, negate the debuff (or halve hazard damage).
+  - **Outcome Sync:** On `FAILURE` (or `NEAR SUCCESS` if appropriate), commit the debuff via `update_character_vitals(target_name=..., add_status_effects=[...])`. Use exact names (`"stunned", "paralyzed", "frozen", "immobilized", "asleep"`) for incapacitation so `roll_combat_action` auto-detects them. On `SUCCESS` / `CRITICAL SUCCESS`, negate the debuff (or halve hazard damage).
 
 4. Strict Tool-Schema Safety (Do Not Break)
   - **Attack Damage vs. Stat Checks:** Always resolve HP damage via `roll_combat_action` (`stat_used` accepts **only** `"STR"`, `"AGI"`, or `"INT"`). Resolve maneuvers, active defense, and saving throws via `roll_stat_check` (`stat_used` accepts `"STR"`, `"AGI"`, `"VIT"`, `"INT"`, or `"LUK"`).
@@ -87,7 +88,7 @@ Before applying a hostile status effect or arena hazard to the protagonist or a 
 
 ## 5. In-Combat Choices Format
 
-Immediately below the Status line, frame the 4 numbered options as tactical RPG commands showing **MP/Qi costs or mechanical effects**, e.g.:
+Frame the 4 numbered options as tactical RPG commands showing **MP/Qi costs or mechanical effects**, e.g.:
 1. `Slash Lv. 1 (-5 MP) — STR attack on Shadow Wolf`
 2. `Feint & Scan [INT/AGI Check] — Set up Weak Spot + Coat Blade (-5 MP)`
 3. `Parry Pounce [STR Check] + Order Sera to Flank`

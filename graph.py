@@ -1,5 +1,4 @@
 from typing import Annotated, Literal, TypedDict
-import re
 from langchain_core.messages import AIMessage, AnyMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import StructuredTool
 from langgraph.graph import END, START, StateGraph
@@ -15,72 +14,54 @@ from tools import (
     apply_currency_deltas_to_save,
     load_state,
     save_state,
+    tick_status_effects,
 )
 
 SETUP_TOOL_OBJS = [StructuredTool.from_function(fn) for fn in SETUP_TOOLS]
 GAMEPLAY_TOOL_OBJS = [StructuredTool.from_function(fn) for fn in GAMEPLAY_TOOLS]
 TOOL_MAP = {t.name: t for t in SETUP_TOOL_OBJS + GAMEPLAY_TOOL_OBJS}
 
-_COMBAT_END_RE = re.compile(
-    r"(?:\[System:\s*VICTORY!|\bvictory\b|\bdefeated\b|\bslain\b|\bvanquished\b"
-    r"|\bfled\b|\bretreated\b|\bescaped\b|\bstandoff\s+ended\b|\bbattle\s+ended\b)",
-    re.IGNORECASE,
-)
 
-
-def _message_text(msg: AnyMessage) -> str:
-    content = getattr(msg, "content", "")
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts: list[str] = []
-        for block in content:
-            if isinstance(block, str):
-                parts.append(block)
-            elif isinstance(block, dict) and block.get("text"):
-                parts.append(str(block["text"]))
-        return "\n".join(parts)
-    return str(content or "")
-
-
-def _turn_called_scene_exit(messages: list[AnyMessage]) -> bool:
+def _turn_called_currency_tool(messages: list[AnyMessage]) -> bool:
+    markers = {
+        "manage_inventory_and_currency": "Currencies:",
+        "manage_quest": "Credited currencies:",
+    }
     for msg in reversed(messages):
         if isinstance(msg, HumanMessage):
             break
-        if isinstance(msg, ToolMessage) and msg.name == "update_scene_state":
-            text = _message_text(msg)
-            if "Mode -> Exploration" in text:
+        if isinstance(msg, ToolMessage) and msg.name in markers:
+            if markers[msg.name] in str(msg.content):
                 return True
     return False
 
+def _message_text(message: AnyMessage) -> str:
+    content = message.content
+    if isinstance(content, str):
+        return content.strip()
+    return "".join(
+        b if isinstance(b, str) else str(b.get("text", "")) for b in content
+    ).strip()
 
-def _turn_called_currency_tool(messages: list[AnyMessage]) -> bool:
+
+def _turn_counts_as_round(messages: list[AnyMessage], mode: str) -> bool:
+    """OOC turns never count. In combat, only turns that rolled dice count."""
+    rolled = False
     for msg in reversed(messages):
         if isinstance(msg, HumanMessage):
+            if _message_text(msg).upper().startswith("OOC:"):
+                return False
             break
-        if isinstance(msg, ToolMessage) and msg.name == "manage_inventory_and_currency":
-            return True
-    return False
+        if isinstance(msg, ToolMessage) and msg.name in ("roll_combat_action", "roll_stat_check"):
+            rolled = rolled or not str(msg.content).startswith("Tool error")
+    return rolled or mode != "Combat"
 
 
 class AgentState(TypedDict):
     messages: Annotated[list[AnyMessage], add_messages]
     save_path: str | None
     finalized_turn: bool
-
-
-def combat_exit_nudge_node(state: AgentState) -> dict:
-    return {
-        "messages": [
-            HumanMessage(
-                content=(
-                    "[System Enforcement: Combat Exit] The fight has ended in your narration, "
-                    "but GameState.mode is still Combat. Call "
-                    'update_scene_state(mode="Exploration") now, then output the final scene cleanly.'
-                )
-            )
-        ]
-    }
+    sync_note: str
 
 
 def _trim_messages(messages: list[AnyMessage], max_messages: int = 20) -> list[AnyMessage]:
@@ -216,36 +197,45 @@ def custom_tool_node(state: AgentState) -> dict:
 
 def finalize_turn_node(state: AgentState) -> dict:
     """
-    Single structured-output pass (no tools bound) that emits final narration
-    plus deterministic currency_deltas and optional mode_override.
+    Bookkeeping pass after the GM replies. The GM reply stays as the narration;
+    this records missed currency/mode changes and counts down timed effects.
     """
     save_path = state.get("save_path")
     messages = state.get("messages") or []
     already_used_currency_tool = _turn_called_currency_tool(messages)
 
+    draft = messages[-1]
+    draft_missing = not _message_text(draft)
     history = list(_trim_messages(messages))
-    while history and isinstance(history[-1], AIMessage) and not getattr(history[-1], "tool_calls", None):
+    if draft_missing:
         history.pop()
 
     system_prompt = build_system_prompt(save_path)
     finalize_instruction = (
-        "Return a TurnResponse JSON object. Put the exact final scene narration in `narration`. "
+        "Return a TurnResponse JSON object with this turn's bookkeeping. Do not rewrite the GM reply. "
         "Put any NEW unrecorded currency gains/losses from this turn in `currency_deltas` "
-        "(canonical keys like {'System Coins': 15}); leave `currency_deltas` empty {} if "
-        "`manage_inventory_and_currency` already handled them in this turn. "
+        "(canonical keys like {'System Coins': 15}); leave `currency_deltas` empty {} "
+        "if a tool already handled them. Never include quest rewards in `currency_deltas` (they are handled by manage_quest). "
         "Only set `mode_override` if the turn explicitly enters Combat or returns to Exploration."
     )
+    request = "Record the bookkeeping for this turn now."
+    if draft_missing:
+        request = "The GM reply for this turn is empty. Write it in `narration`, and record the bookkeeping."
     prompt_messages = [
         SystemMessage(content=f"{system_prompt}\n\n{finalize_instruction}"),
         *history,
-        HumanMessage(content="Produce the final TurnResponse for this turn now."),
+        HumanMessage(content=request),
     ]
 
     parsed: TurnResponse = get_structured_turn_llm(TurnResponse).invoke(prompt_messages)
 
+    sync_notes: list[str] = []
+
     if save_path:
         if parsed.currency_deltas and not already_used_currency_tool:
-            apply_currency_deltas_to_save(save_path, parsed.currency_deltas)
+            currency_summary = apply_currency_deltas_to_save(save_path, parsed.currency_deltas)
+            if currency_summary:
+                sync_notes.append(currency_summary)
 
         if parsed.mode_override in ("Exploration", "Combat"):
             with _STATE_LOCK:
@@ -253,15 +243,23 @@ def finalize_turn_node(state: AgentState) -> dict:
                 if game_state.mode != parsed.mode_override:
                     game_state.mode = parsed.mode_override
                     save_state(game_state)
+                    sync_notes.append(f"Mode -> {parsed.mode_override}")
 
-    return {
-        "messages": [AIMessage(content=parsed.narration)],
-        "finalized_turn": True,
-    }
+        if _turn_counts_as_round(messages, load_state(save_path).mode):
+            expired = tick_status_effects(save_path)
+            if expired.startswith("Expired"):
+                sync_notes.append(expired)
+
+    update = {"sync_note": " | ".join(sync_notes), "finalized_turn": True}
+    if draft_missing:
+        # Same id, so this replaces the empty reply instead of adding a second one
+        update["messages"] = [AIMessage(content=parsed.narration, id=draft.id)]
+    return update
+
 
 def should_continue(
     state: AgentState,
-) -> Literal["tools", "combat_exit_nudge", "finalize", "__end__"]:
+) -> Literal["tools", "finalize", "__end__"]:
     messages = state.get("messages") or []
     if not messages:
         return END
@@ -275,25 +273,6 @@ def should_continue(
     if not save_path:
         return END
 
-    last_human_idx = max(
-        (i for i, m in enumerate(messages) if isinstance(m, HumanMessage)),
-        default=-1,
-    )
-    turn_slice = messages[last_human_idx + 1 :] if last_human_idx >= 0 else messages
-
-    already_combat_nudged = any(
-        isinstance(m, HumanMessage)
-        and _message_text(m).startswith("[System Enforcement: Combat Exit]")
-        for m in turn_slice
-    )
-    if not already_combat_nudged and not _turn_called_scene_exit(messages):
-        try:
-            live_mode = load_state(save_path).mode
-        except Exception:
-            live_mode = None
-        if live_mode == "Combat" and _COMBAT_END_RE.search(_message_text(last_msg)):
-            return "combat_exit_nudge"
-
     if not state.get("finalized_turn"):
         return "finalize"
 
@@ -305,7 +284,6 @@ def build_graph(checkpointer=None):
     workflow = StateGraph(AgentState)
     workflow.add_node("gm", gm_node)
     workflow.add_node("tools", custom_tool_node)
-    workflow.add_node("combat_exit_nudge", combat_exit_nudge_node)
     workflow.add_node("finalize", finalize_turn_node)
 
     workflow.add_edge(START, "gm")
@@ -314,13 +292,11 @@ def build_graph(checkpointer=None):
         should_continue,
         {
             "tools": "tools",
-            "combat_exit_nudge": "combat_exit_nudge",
             "finalize": "finalize",
             END: END,
         },
     )
     workflow.add_edge("tools", "gm")
-    workflow.add_edge("combat_exit_nudge", "gm")
     workflow.add_edge("finalize", END)
 
-    return workflow.compile(checkpointer=checkpointer)
+    return workflow.compile(checkpointer=checkpointer)

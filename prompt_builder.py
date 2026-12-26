@@ -73,7 +73,7 @@ def build_system_prompt(save_path: str | None) -> str:
         imported = list(dict.fromkeys(m for m in state.imported_mechanisms if m != state.primary_subgenre))
         if imported:
             system_prompt += "\n\n---Hybrid Rules---\n\n" + _read_prompt("hybrid_rules.md")
-            for mech in state.imported_mechanisms:
+            for mech in imported:
                 system_prompt += "\n\n---Subgenre Mechanics---\n\n" + _extract_section(_read_prompt(f"subgenres/{mech}.md"), "Importable Mechanisms (For Hybrid Settings)")
         if(state.mode == "Combat"):
             system_prompt += "\n\n---Combat Mode Rules---\n\n" + _read_prompt("combat_rules.md")
@@ -83,7 +83,3 @@ def build_system_prompt(save_path: str | None) -> str:
     else:
         system_prompt += "\n\n---Subgenre Catalog---\n\n" + _build_setup_subgenre_catalog()
         return system_prompt
-
-# with open("bug.txt", "w", encoding="utf-8") as file:
-#     file.write(build_system_prompt(None))
-#     file.write(_build_setup_subgenre_catalog())

@@ -99,10 +99,25 @@ def _extract_turn_output(messages: list[Any]) -> tuple[str, list[dict[str, str]]
 
     for msg in turn_messages:
         if isinstance(msg, ToolMessage):
+            tool_name = msg.name or "tool"
+            tool_result = _extract_text(msg.content)
+
+            # If a previous call to the same tool errored on this turn and
+            # this retry succeeded, drop the earlier error from System Actions.
+            if not tool_result.startswith("Tool error"):
+                tool_logs = [
+                    log
+                    for log in tool_logs
+                    if not (
+                        log["name"] == tool_name
+                        and log["result"].startswith("Tool error")
+                    )
+                ]
+
             tool_logs.append(
                 {
-                    "name": msg.name or "tool",
-                    "result": _extract_text(msg.content),
+                    "name": tool_name,
+                    "result": tool_result,
                 }
             )
         elif isinstance(msg, AIMessage):
@@ -184,9 +199,12 @@ def _render_quest_card(quest: Quest, expanded: bool = False) -> None:
             st.markdown("**Objectives**")
             for obj in quest.objectives:
                 st.markdown(f"- {obj}")
-        if quest.rewards:
-            reward_str = ", ".join(f"{k}: {v}" for k, v in quest.rewards.items())
+        if quest.currency_rewards:
+            reward_str = ", ".join(f"{k}: {v}" for k, v in quest.currency_rewards.items())
             st.caption(f"Rewards: {reward_str}")
+        if quest.item_rewards:
+            item_str = ", ".join(f"{k} x{v}" for k, v in quest.item_rewards.items())
+            st.caption(f"Item rewards: {item_str}")
 
 
 def _render_live_sheet(state: GameState, save_path: str) -> None:
@@ -257,11 +275,11 @@ def _render_live_sheet(state: GameState, save_path: str) -> None:
                     st.caption(f"Trigger / Restriction: {s.restriction_or_trigger}")
                 st.divider()
 
-        with st.expander(f"Inventory ({len(p.inventory)})", expanded=False):
-            if not p.inventory:
-                st.caption("Inventory empty.")
-            for item in p.inventory:
-                st.markdown(f"- {item}")
+            with st.expander(f"Inventory ({sum(p.inventory.values())})", expanded=False):
+                if not p.inventory:
+                    st.caption("Inventory empty.")
+                for item, qty in p.inventory.items():
+                    st.markdown(f"- {item} x{qty}")
 
         with st.expander("Character Profile", expanded=False):
             st.markdown(f"**Style:** {p.combat_style}")
@@ -472,7 +490,8 @@ def _execute_turn(user_text: str) -> None:
                     {
                         "messages": [HumanMessage(content=user_text)],
                         "save_path": st.session_state.save_path,
-                        "finalized_turn": False
+                        "finalized_turn": False,
+                        "sync_note": "",
                     },
                     config=config,
                 )
@@ -482,6 +501,8 @@ def _execute_turn(user_text: str) -> None:
                     st.session_state.save_path = new_save_path
 
                 narration, tool_logs = _extract_turn_output(result.get("messages", []))
+                if result.get("sync_note"):
+                    tool_logs.append({"name": "state_sync", "result": result["sync_note"]})
                 st.session_state.chat_history.append(
                     {
                         "role": "assistant",
