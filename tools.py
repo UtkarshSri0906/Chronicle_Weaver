@@ -1,10 +1,11 @@
+import json
 import random
 import re
 import threading
 from pathlib import Path
 from typing import Annotated,Literal
 from langchain_core.tools import InjectedToolArg
-from models import AttackElement, Gear, Character, Companion, GameState, InventoryItem, Protagonist, Quest, Skill, SubgenreKey, find_key, clean_item_name, clean_currency_name
+from models import AttackElement, Gear, Character, Companion, Enemy, EnemyUpdate, GameState, InventoryItem, Protagonist, Quest, Skill, SubgenreKey, find_key, clean_item_name, clean_currency_name
 
 
 # ==============================================================================
@@ -35,6 +36,11 @@ def _new_save_path(campaign_title: str) -> Path:
 
 def save_state(state: GameState, save_path: str | Path) -> str:
     """Writes GameState back to the file it belongs to and returns the path."""
+    # Every write goes through here, so HP/MP can never exceed the current maximum
+    for char in (state.protagonist, *state.recruited_roster):
+        max_hp, max_mp = effective_max(state, char)
+        char.hp = max(0, min(char.hp, max_hp))
+        char.mp = max(0, min(char.mp, max_mp))
     path = Path(save_path)
     path.write_text(state.model_dump_json(indent=2), encoding="utf-8")
     return str(path)
@@ -111,6 +117,10 @@ def _add_items(inventory: dict[str, int], items: dict[str, int]) -> dict[str, in
     return added
 
 STAT_KEYS = ("STR", "AGI", "VIT", "INT", "LUK")
+HP_PER_VIT = 5
+MP_PER_INT = 3
+STAT_POINTS_PER_LEVEL = 5
+MAX_STAT_GAIN_PER_CALL = 3  # keeps stat_changes from standing in for level-up points
 
 def describe_gear(gear: Gear) -> str:
     parts = [f"{getattr(gear, k):+d} {k}" for k in STAT_KEYS if getattr(gear, k)]
@@ -143,6 +153,82 @@ def _register_gear(state: GameState, gear: list[Gear] | None) -> list[str]:
         noted.append(f"{key}: {describe_gear(piece)}")
     return noted
 
+def effective_max(state: GameState, char: Character | Enemy) -> tuple[int, int]:
+    """Max HP and MP including VIT/INT from equipped gear. The save keeps the values without gear."""
+    if isinstance(char, Enemy):
+        return char.max_hp, char.max_mp
+    bonus = gear_bonuses(state, char)[0]
+    return (
+        max(1, char.max_hp + HP_PER_VIT * bonus["VIT"]),
+        max(0, char.max_mp + MP_PER_INT * bonus["INT"]),
+    )
+
+def _change_base_stat(char: Character | Enemy, stat: str, delta: int) -> None:
+    """Permanently changes a stat. For party members, VIT also moves max HP and INT max MP."""
+    old = char.stats.get(stat, 10)
+    new = max(1, old + delta)
+    char.stats[stat] = new
+    if isinstance(char, Enemy):
+        return
+    gained = new - old
+    if stat == "VIT":
+        char.max_hp = max(1, char.max_hp + HP_PER_VIT * gained)
+        if gained > 0 and char.hp > 0:  # a boost never revives someone at 0 HP
+            char.hp += HP_PER_VIT * gained
+    elif stat == "INT":
+        char.max_mp = max(0, char.max_mp + MP_PER_INT * gained)
+        if gained > 0:
+            char.mp += MP_PER_INT * gained
+
+def _start_at_full(state: GameState, char: Character) -> None:
+    """A new character starts full, including any HP/MP their starting gear adds."""
+    for current, cap in (("hp", "max_hp"), ("mp", "max_mp")):
+        if current not in char.model_fields_set:
+            setattr(char, current, getattr(char, cap))
+        elif getattr(char, current) > getattr(char, cap):
+            setattr(char, cap, getattr(char, current))  # e.g. "999 MP" given without max_mp
+    max_hp, max_mp = effective_max(state, char)
+    if char.hp >= char.max_hp:
+        char.hp = max_hp
+    if char.mp >= char.max_mp:
+        char.mp = max_mp
+
+def _find_enemy(state: GameState, name: str) -> Enemy | None:
+    query = name.strip().lower()
+    return next((e for e in state.enemies if e.name.lower() == query), None)
+
+def _find_combatant(state: GameState, name: str) -> Character | Enemy | None:
+    """A party member or an enemy in the fight."""
+    return _find_character(state, name) or _find_enemy(state, name)
+
+def _tracked_names(state: GameState) -> str:
+    everyone = [state.protagonist, *state.recruited_roster, *state.enemies]
+    return ", ".join(c.name for c in everyone)
+
+def _remove_enemy(state: GameState, enemy: Enemy, outcome: str) -> str:
+    """Drops a slain/captured enemy and reports what the GM needs for XP and loot."""
+    state.enemies.remove(enemy)
+    rank = f", {enemy.rank}" if enemy.rank else ""
+    count = f" x{enemy.count}" if enemy.count > 1 else ""
+    note = f"{enemy.name}{count} (Lv. {enemy.level}{rank}, {enemy.tier}) {outcome} and removed."
+    if not state.enemies:
+        note += " No enemies remain: award XP and drops, then call update_scene_state(mode='Exploration')."
+    return note
+
+def _chip_guard(enemy: Enemy, amount: int) -> str:
+    """Lowers Guard; at 0 the enemy loses its intent and is stunned for a round."""
+    if amount <= 0 or enemy.max_guard <= 0 or enemy.guard <= 0:
+        return ""
+    enemy.guard = max(0, enemy.guard - amount)
+    note = f"Guard {enemy.guard}/{enemy.max_guard}"
+    if enemy.guard == 0:
+        enemy.intent = ""
+        if "stunned" not in (s.lower() for s in enemy.status_effects):
+            enemy.status_effects.append("stunned")
+            enemy.effect_rounds["stunned"] = 1
+        note += " GUARD BREAK: intent cancelled, stunned"
+    return note
+
 # ==============================================================================
 # 2. SETUP TOOL (Fired Automatically Upon Step 1B Lock-In)
 # ==============================================================================
@@ -150,7 +236,6 @@ def _register_gear(state: GameState, gear: list[Gear] | None) -> list[str]:
 def initialize_campaign_save(
     campaign_title: str,
     primary_subgenre: SubgenreKey,
-    imported_mechanisms: list[SubgenreKey],
     difficulty_tone: str,
     starting_location: str,
     protagonist: Protagonist,
@@ -159,14 +244,11 @@ def initialize_campaign_save(
     gear: list[Gear] | None = None,
 ) -> str:
     """
-    Creates the initial JSON save file ONLY after Step 1B is explicitly confirmed by the player.
-    - Do NOT call this immediately after Step 1A (setting, hybrid mechanisms, and tone).
-    - Before calling, you must ask for character profile details AND recommend 3-4 tailored
-    starting/signature ('cheat') skills (showing Active/Passive, level, mp_cost, and
-    restriction_or_trigger), then wait for the player's approval in a separate reply.
+    Creates the initial JSON save file.
+    - Call this only after the player confirms the Step 1B recap, which includes any skills
+    and details you auto-filled for fields they left blank.
     - List starting gear in protagonist.inventory with equipped=true for anything worn.
     - Describe any item that grants bonuses in `gear`.
-    - Never invent or auto-pick the player's starting skills without confirmation.
     - Format protagonist.currencies as a JSON dict mapping name to int, e.g. {"Copper Coins": 12}.
     """
     _enforce_passive_mp(protagonist.skills)
@@ -174,7 +256,6 @@ def initialize_campaign_save(
     state = GameState(
         campaign_title=campaign_title,
         primary_subgenre=primary_subgenre,
-        imported_mechanisms=imported_mechanisms,
         difficulty_tone=difficulty_tone,
         day=starting_day,
         time_hhmm=starting_time_hhmm,
@@ -187,6 +268,8 @@ def initialize_campaign_save(
     )
 
     _register_gear(state, gear)
+    state.protagonist.stat_points = 0
+    _start_at_full(state, state.protagonist)
     with _STATE_LOCK:
         filepath = save_state(state, _new_save_path(campaign_title))
     return f"{SAVE_CREATED_PREFIX}{filepath}"
@@ -249,11 +332,13 @@ def update_scene_state(
     mode: Literal["Exploration", "Combat"] | None = None,
     mark_safe_checkpoint: bool = False,
     log_entry: str | None = None,
+    difficulty_tone: str | None = None,
 ) -> str:
     """
     Updates current location, switches between Exploration and Combat modes,
-    updates the Last Safe Checkpoint when entering a safe zone, and optionally
-    appends a major beat to the chronicle_log.
+    updates the Last Safe Checkpoint when entering a safe zone, optionally
+    appends a major beat to the chronicle_log, and changes the difficulty when
+    the player asks for it. Switching to Exploration clears all enemies.
     """
     with _STATE_LOCK:
         state = load_state(save_path)
@@ -268,6 +353,16 @@ def update_scene_state(
         if mode:
             state.mode = mode
             changes.append(f"Mode -> {mode}")
+            if mode == "Combat":
+                state.combat_round = state.combat_round or 1
+            else:
+                if state.enemies:
+                    changes.append(f"Cleared enemies: {', '.join(e.name for e in state.enemies)}")
+                state.enemies.clear()
+                state.combat_round = 0
+        if difficulty_tone:
+            state.difficulty_tone = difficulty_tone
+            changes.append(f"Difficulty -> {difficulty_tone}")
         if log_entry:
             stamped = f"Day {state.day}, {state.time_hhmm} — {log_entry}"
             state.chronicle_log.append(stamped)
@@ -287,13 +382,17 @@ def tick_status_effects(save_path: str) -> str:
     with _STATE_LOCK:
         state = load_state(save_path)
         expired = []
-        for char in [state.protagonist, *state.recruited_roster]:
+        for char in [state.protagonist, *state.recruited_roster, *state.enemies]:
             for name in list(char.effect_rounds):
                 char.effect_rounds[name] -= 1
                 if char.effect_rounds[name] < 0:
                     del char.effect_rounds[name]
                     char.status_effects = [e for e in char.status_effects if e.lower() != name]
                     expired.append(f"{char.name}: {name}")
+            # Guard refills once the Guard Break stun is over
+            if isinstance(char, Enemy) and char.max_guard and char.guard == 0:
+                if "stunned" not in (s.lower() for s in char.status_effects):
+                    char.guard = char.max_guard
         save_state(state, save_path)
         return f"Expired: {expired}" if expired else "No effects expired."
 
@@ -308,35 +407,59 @@ def update_character_vitals(
     remove_status_effects: list[str] | None = None,
     rescue_window_minutes: int = 90,
     duration_rounds: int | None = None,
+    max_hp_delta: int = 0,
+    max_mp_delta: int = 0,
 ) -> str:
     """
-    Modifies HP, MP, XP (with auto level-up), core stats (STR/AGI/VIT/INT/LUK),
-    and status effects for the protagonist or any companion.
-    - Use mp_delta for freeform/non-skill MP use outside roll_combat_action
-      (e.g., coating a sword before a fight, channeling mana, magic light).
-    - Sign rule: SPENDING/DAMAGE uses negative values (mp_delta=-5, hp_delta=-10);
-      healing/restoration uses positive values (mp_delta=5).
-    Never use stat_changes for gear: equipped bonuses apply automatically.
-    Automatically opens a 1-2 hour rescue window if a companion drops to 0 HP.
+    Modifies HP, MP, XP (with auto level-up), core stats, max HP/MP and status effects
+    for the protagonist, a companion or an enemy in the fight.
+    - Award XP with xp_gain. This is the only way anyone levels up.
+    - Sign rule: SPENDING/DAMAGE is negative (mp_delta=-5, hp_delta=-10); healing is positive.
+    - Use mp_delta for MP use outside roll_combat_action (coating a sword, channeling, light).
+    - stat_changes, max_hp_delta and max_mp_delta are for PERMANENT changes (boons, curses,
+      absorption). VIT also moves max HP and INT max MP. Never use them for gear bonuses
+      or level-up stat points. stat_changes can raise at most 3 points per call.
+    Enemies at 0 HP are removed. A companion at 0 HP gets a 1-2 hour rescue window.
     """
     
     with _STATE_LOCK:
         state = load_state(save_path)
-        char = _find_character(state, target_name)
+        char = _find_combatant(state, target_name)
         if not char:
-            return f"Character '{target_name}' not found."
+            return f"Tool error: '{target_name}' not found. Tracked: {_tracked_names(state)}."
+
+        changes = {k.strip().upper(): v for k, v in (stat_changes or {}).items()}
+        unknown = [k for k in changes if k not in STAT_KEYS]
+        if unknown:
+            return f"Tool error: unknown stat(s) {unknown}; use {', '.join(STAT_KEYS)}. Nothing was changed."
+        gain = sum(v for v in changes.values() if v > 0)
+        if isinstance(char, Character) and gain > MAX_STAT_GAIN_PER_CALL:
+            return (f"Tool error: stat_changes can raise at most {MAX_STAT_GAIN_PER_CALL} points per call "
+                    f"(asked {gain}). Nothing was changed.")
+        if mp_delta < 0 and char.mp < abs(mp_delta):
+            return f"Action failed: {char.name} has {char.mp} MP, needs {abs(mp_delta)} MP. Nothing was changed."
 
         notes: list[str] = []
 
+        # Permanent changes first, so healing below uses the new maximums
+        if max_hp_delta:
+            char.max_hp = max(1, char.max_hp + max_hp_delta)
+        if max_mp_delta:
+            char.max_mp = max(0, char.max_mp + max_mp_delta)
+        for stat, delta in changes.items():
+            _change_base_stat(char, stat, delta)
+        if changes:
+            gear = gear_bonuses(state, char)[0] if isinstance(char, Character) else dict.fromkeys(STAT_KEYS, 0)
+            notes.append("Stats: " + ", ".join(f"{k} {char.stats[k] + gear[k]}" for k in changes))
+
         # HP & MP clamping
-        if mp_delta < 0 and char.mp < abs(mp_delta): 
-            return f"Action failed: {char.name} has {char.mp} MP, needs {abs(mp_delta)} MP."
-        if hp_delta:
-            char.hp = max(0, min(char.max_hp, char.hp + hp_delta))
-            notes.append(f"HP: {char.hp}/{char.max_hp}")
-        if mp_delta:
-            char.mp = max(0, min(char.max_mp, char.mp + mp_delta))
-            notes.append(f"MP: {char.mp}/{char.max_mp}")
+        max_hp, max_mp = effective_max(state, char)
+        char.hp = max(0, min(max_hp, char.hp + hp_delta))
+        char.mp = max(0, min(max_mp, char.mp + mp_delta))
+        if hp_delta or max_hp_delta or "VIT" in changes:
+            notes.append(f"HP: {char.hp}/{max_hp}")
+        if mp_delta or max_mp_delta or "INT" in changes:
+            notes.append(f"MP: {char.mp}/{max_mp}")
 
         # Companion knockout & rescue deadline check
         if isinstance(char, Companion):
@@ -356,7 +479,9 @@ def update_character_vitals(
             )
             
         # XP & deterministic level-up loop
-        if xp_gain > 0:
+        if xp_gain > 0 and isinstance(char, Enemy):
+            notes.append("XP ignored for enemies")
+        elif xp_gain > 0:
             char.xp += xp_gain
             leveled_up = 0
             while char.xp >= char.max_xp:
@@ -365,23 +490,22 @@ def update_character_vitals(
                 char.max_xp = int(char.max_xp * 1.5)
                 char.max_hp += 20
                 char.max_mp += 15
-                char.hp = char.max_hp
-                char.mp = char.max_mp
                 leveled_up += 1
             if leveled_up:
+                char.hp, char.mp = effective_max(state, char)
                 notes.append(
                     f"LEVEL UP (+{leveled_up}) -> Lv. {char.level} "
-                    f"(HP {char.hp}/{char.max_hp}, MP {char.mp}/{char.max_mp})"
+                    f"(full: {char.hp} HP, {char.mp} MP)"
                 )
+                gained = STAT_POINTS_PER_LEVEL * leveled_up
+                char.stat_points += gained
+                if isinstance(char, Protagonist):
+                    next_step = "Only the player can assign them, in the sidebar."
+                else:
+                    next_step = "Assign them now with allocate_companion_stats to fit their combat style."
+                notes.append(f"+{gained} stat points ({char.stat_points} unspent). {next_step}")
             else:
                 notes.append(f"XP: {char.xp}/{char.max_xp}")
-
-        # Core stat updates
-        if stat_changes:
-            for stat, delta in stat_changes.items():
-                key = stat.upper()
-                char.stats[key] = max(1, char.stats.get(key, 10) + delta)
-            notes.append(f"Stats updated: {stat_changes}")
 
         # Buffs / Debuffs
         if remove_status_effects:
@@ -403,6 +527,9 @@ def update_character_vitals(
             span = f" for {duration_rounds} round(s)" if duration_rounds else " until cured"
             notes.append(f"Added effects: {add_status_effects}{span}")
 
+        if isinstance(char, Enemy) and char.hp == 0:
+            notes.append(_remove_enemy(state, char, "defeated"))
+
         save_state(state, save_path)
         return f"{char.name} updated — " + " | ".join(notes) if notes else f"{char.name} unchanged."
 
@@ -410,12 +537,16 @@ def update_character_vitals(
 def manage_skill(
     save_path: SavePathArg,
     target_name: str,
-    skill: Skill,
+    skill: Skill | None = None,
     level_delta: int = 0,
+    remove_skills: list[str] | None = None,
 ) -> str:
     """
-    Adds a new Skill or updates/levels up an existing Skill on the protagonist
-    or a companion. Enforces mp_cost = 0 for all Passive skills.
+    Adds, updates, levels up or removes Skills on the protagonist or a companion.
+    - Learn or change a skill: pass `skill` (its level changes only via level_delta).
+    - Lose a skill: pass its name in `remove_skills`.
+    - Fuse skills: pass the old names in `remove_skills` and the new one in `skill`.
+    Enforces mp_cost = 0 for all Passive skills.
     """
     with _STATE_LOCK:
         state = load_state(save_path)
@@ -423,26 +554,42 @@ def manage_skill(
         if not char:
             return f"Character '{target_name}' not found."
 
-        if skill.category == "Passive":
-            skill.mp_cost = 0
+        notes: list[str] = []
+        if remove_skills:
+            owned = {s.name.lower() for s in char.skills}
+            missing = [n for n in remove_skills if n.strip().lower() not in owned]
+            if missing:
+                return f"Tool error: {char.name} does not have {missing}. Nothing was changed."
+            drop = {n.strip().lower() for n in remove_skills}
+            removed = [s.name for s in char.skills if s.name.lower() in drop]
+            char.skills = [s for s in char.skills if s.name.lower() not in drop]
+            notes.append(f"Removed skills {removed} from {char.name}.")
 
-        for idx, existing in enumerate(char.skills):
-            if existing.name.lower() == skill.name.lower():
-                # Copy only fields the model actually sent; level changes only via level_delta
-                changes = skill.model_dump(exclude_unset=True, exclude={"name", "level"})
-                updated = existing.model_copy(update=changes)
-                if level_delta and existing.level > 0:
-                    updated.level = max(1, existing.level + level_delta)
-                if updated.category == "Passive":
-                    updated.mp_cost = 0
-                char.skills[idx] = updated
-                save_state(state, save_path)
-                return (f"Updated skill '{updated.name}' (Lv. {updated.level}, "
-                        f"{updated.category}, {updated.mp_cost} MP) on {char.name}.")
-        
-        char.skills.append(skill)
+        if skill:
+            if skill.category == "Passive":
+                skill.mp_cost = 0
+
+            for idx, existing in enumerate(char.skills):
+                if existing.name.lower() == skill.name.lower():
+                    # Copy only fields the model actually sent; level changes only via level_delta
+                    changes = skill.model_dump(exclude_unset=True, exclude={"name", "level"})
+                    updated = existing.model_copy(update=changes)
+                    if level_delta and existing.level > 0:
+                        updated.level = max(1, existing.level + level_delta)
+                    if updated.category == "Passive":
+                        updated.mp_cost = 0
+                    char.skills[idx] = updated
+                    notes.append(f"Updated skill '{updated.name}' (Lv. {updated.level}, "
+                                 f"{updated.category}, {updated.mp_cost} MP) on {char.name}.")
+                    break
+            else:
+                char.skills.append(skill)
+                notes.append(f"Added new {skill.category} skill '{skill.name}' ({skill.mp_cost} MP) to {char.name}.")
+
+        if not notes:
+            return "No skill change."
         save_state(state, save_path)
-        return f"Added new {skill.category} skill '{skill.name}' ({skill.mp_cost} MP) to {char.name}."
+        return " ".join(notes)
 
 
 def manage_inventory_and_currency(
@@ -452,16 +599,20 @@ def manage_inventory_and_currency(
     currency_deltas: dict[str, int] | None = None,
     new_rank_title: str | None = None,
     gear: list[Gear] | None = None,
+    new_job_class: str | None = None,
+    add_titles: list[str] | None = None,
 ) -> str:
     """
     Adds/removes non-currency items from the protagonist's inventory, updates currencies
-    (preventing negative balances), or updates the protagonist's rank_title.
+    (preventing negative balances), or updates the protagonist's rank_title, job class or titles.
+    If anything to remove or spend is missing, the whole call is refused and nothing changes.
     Pass `gear` for any item that grants bonuses (loot, rewards, enchantments, upgrades);
     passing an item again replaces its bonuses.
     add_items/remove_items map item name to quantity, e.g. add_items={"E-Rank Core": 2}.
     Do NOT pass coins, money, or currencies in add_items—record them only in currency_deltas.
     Always call this for ANY currency gain or loss—including Constellation coin
-    donations, quest payouts, NPC tips/bribes, market sales, or looted purses.
+    donations, NPC tips/bribes, market sales, or looted purses. Do NOT use it for quest
+    rewards: manage_quest pays those automatically.
     Example for Constellation donations: manage_inventory_and_currency(currency_deltas={"System Coins": 10})
     """
     with _STATE_LOCK:
@@ -494,45 +645,32 @@ def manage_inventory_and_currency(
             if removed:
                 notes.append(f"Removed items: {removed}")
             if missing:
-                notes.append(f"Not found in inventory: {missing}")
+                # Returning before the save discards everything, so nothing is paid or added
+                return f"Action failed: not enough in inventory: {missing}. Nothing was changed."
 
         if currency_deltas:
             for raw, delta in currency_deltas.items():
                 currency = find_key(p.currencies, clean_currency_name(raw))
                 current = p.currencies.get(currency, 0)
                 if current + delta < 0:
-                    return f"Insufficient {currency}: have {current}, tried to spend {abs(delta)}."
+                    return (f"Action failed: insufficient {currency}: have {current}, "
+                            f"tried to spend {abs(delta)}. Nothing was changed.")
                 p.currencies[currency] = current + delta
             notes.append(f"Currencies: {p.currencies}")
 
         if new_rank_title:
             p.rank_title = new_rank_title
             notes.append(f"Rank/Title -> {new_rank_title}")
+        if new_job_class:
+            p.job_class = new_job_class
+            notes.append(f"Class -> {new_job_class}")
+        new_titles = [t for t in add_titles or [] if t not in p.titles]
+        if new_titles:
+            p.titles.extend(new_titles)
+            notes.append(f"Titles gained: {new_titles}")
 
         save_state(state, save_path)
         return " | ".join(notes) if notes else "No inventory or currency changes."
-
-def apply_currency_deltas_to_save(save_path: str, currency_deltas: dict[str, int]) -> str:
-    """Applies currency deltas under _STATE_LOCK; skips any that would go below zero."""
-    if not currency_deltas:
-        return ""
-    with _STATE_LOCK:
-        state = load_state(save_path)
-        currencies = state.protagonist.currencies
-        applied = False
-        for raw, delta in currency_deltas.items():
-            if not isinstance(delta, int) or delta == 0:
-                continue
-            name = find_key(currencies, clean_currency_name(raw))
-            current = currencies.get(name, 0)
-            if current + delta < 0:
-                continue
-            currencies[name] = current + delta
-            applied = True
-        if not applied:
-            return ""
-        save_state(state, save_path)
-        return f"Currencies: {currencies}"
 
 def manage_equipment(
     save_path: SavePathArg,
@@ -587,7 +725,9 @@ def manage_equipment(
             notes.append(f"equipped {key}")
 
         save_state(state, save_path)
-        return f"{char.name}: " + ("; ".join(notes) or "no equipment changes.")
+        max_hp, max_mp = effective_max(state, char)
+        return (f"{char.name}: " + ("; ".join(notes) or "no equipment changes.")
+                + f" | HP {char.hp}/{max_hp}, MP {char.mp}/{max_mp}")
 
 
 # ==============================================================================
@@ -606,6 +746,7 @@ def recruit_companion(save_path: SavePathArg, companion: Companion, gear: list[G
             return f"Companion '{companion.name}' is already in the roster."
 
         _enforce_passive_mp(companion.skills)
+        companion.stat_points = 0
 
         active_count = sum(1 for c in state.recruited_roster if c.active_party and c.status == "Active")
         benched_note = ""
@@ -614,6 +755,7 @@ def recruit_companion(save_path: SavePathArg, companion: Companion, gear: list[G
             benched_note = " (Active party full at 4/4 — placed in idle roster.)"
         state.recruited_roster.append(companion)
         _register_gear(state, gear)
+        _start_at_full(state, companion)
         save_state(state, save_path)
         return f"Recruited {companion.name} (Lv. {companion.level}).{benched_note}"
 
@@ -777,8 +919,6 @@ def roll_combat_action(
     skill_name: str | None = None,
     extra_mp_cost: int = 0,
     tactical_conditions: list[TacticalTag] | None = None,
-    attacker_stat_override: int = 10,
-    attacker_luk_override: int = 10,
     target_defense: int = 5,
     elemental_multiplier: float = 1.0,
     element: AttackElement = "physical",
@@ -786,28 +926,45 @@ def roll_combat_action(
     """
     Deterministically resolves one attack or skill in combat.
     ALWAYS pass all 3 required fields: attacker_name, target_name, and base_power.
-    - attacker_name: Exact protagonist/companion name or enemy name (never omit).
-    - target_name: Exact target name (never omit).
+    - attacker_name / target_name: exact names of party members or enemies in the saved state.
+      Add enemies with spawn_enemies first; unknown names are rejected.
     - base_power: Positive integer skill/attack power (never omit).
-    - element: the attack's damage type. Equipped gear bonuses are added automatically, so never
-      include them in base_power or elemental_multiplier (that is for target weakness/resistance).
-    - Deducts MP if attacker is a party member using an Active skill (+ extra_mp_cost).
-    - Calculates crit chance from base LUK + tactical_conditions.
-    - Applies HP damage automatically if target is the protagonist or a companion.
+    - element: the damage type. Gear bonuses and an enemy's stored weakness (x1.5) apply
+      automatically, so never include them in base_power or elemental_multiplier.
+    - elemental_multiplier: only for resistance (below 1.0) or a party member's weakness.
+    - target_defense: only for party-member targets (raise it for Brace/Parry). Enemies use
+      their stored defense.
+    - Deducts MP (skill cost + extra_mp_cost), calculates crits from LUK + tactical_conditions,
+      applies HP damage, chips enemy Guard on a crit or weakness hit, and removes enemies at 0 HP.
     """
     with _STATE_LOCK:
         state = load_state(save_path)
+        attacker = _find_combatant(state, attacker_name)
+        target = _find_combatant(state, target_name)
+        unknown = [n for n, c in ((attacker_name, attacker), (target_name, target)) if c is None]
+        if unknown:
+            return (
+                f"Tool error: {unknown} not in the saved state. Nothing was rolled. "
+                f"Tracked: {_tracked_names(state)}. Add new enemies with spawn_enemies."
+            )
+
         mode_note = ""
         if state.mode != "Combat":
             state.mode = "Combat"
             mode_note = " | Mode -> Combat"
-        attacker = _find_character(state, attacker_name)
-        target = _find_character(state, target_name)
+        state.combat_round = state.combat_round or 1
 
         mp_note = ""
         gear_note = ""
         gear_mult = 1.0
-        if attacker:
+        skill_label = ""
+        total_cost = max(0, extra_mp_cost)
+        if isinstance(attacker, Enemy):
+            stat_val = attacker.stats.get(stat_used, 10)
+            luk_val = attacker.stats.get("LUK", 10)
+            if not attacker.max_mp:  # enemies without an MP pool don't pay
+                total_cost = 0
+        else:
             bonus, damage = gear_bonuses(state, attacker)
             stat_val = attacker.stats.get(stat_used, 10) + bonus[stat_used]
             luk_val = attacker.stats.get("LUK", 10) + bonus["LUK"]
@@ -819,40 +976,32 @@ def roll_combat_action(
             if applied:
                 gear_note = f" | Gear: {', '.join(applied)}"
 
-            extra_cost = max(0, extra_mp_cost)
-            skill_cost = 0
-            skill_label = ""
             if skill_name:
                 skill = next(
                     (s for s in attacker.skills if s.name.lower() == skill_name.strip().lower()),
                     None,
                 )
                 if not skill:
-                    return f"{attacker.name} does not possess skill '{skill_name}'."
-                skill_cost = 0 if skill.category == "Passive" else skill.mp_cost
+                    return f"Tool error: {attacker.name} does not possess skill '{skill_name}'."
+                total_cost += 0 if skill.category == "Passive" else skill.mp_cost
                 skill_label = f"'{skill.name}'"
 
-            total_cost = skill_cost + extra_cost
-            if total_cost > 0:
-                if attacker.mp < total_cost:
-                    reason = skill_label or "freeform mana use"
-                    return (
-                        f"Action failed: {attacker.name} has {attacker.mp} MP, "
-                        f"needs {total_cost} MP for {reason}."
-                    )
-                attacker.mp -= total_cost
-                mp_note = f" (-{total_cost} MP; {attacker.mp}/{attacker.max_mp} MP left)"
-            
-        else:
-            stat_val = attacker_stat_override
-            luk_val = attacker_luk_override
+        if total_cost > 0:
+            if attacker.mp < total_cost:
+                reason = skill_label or "freeform mana use"
+                return (
+                    f"Action failed: {attacker.name} has {attacker.mp} MP, "
+                    f"needs {total_cost} MP for {reason}."
+                )
+            attacker.mp -= total_cost
+            mp_note = f" (-{total_cost} MP; {attacker.mp}/{effective_max(state, attacker)[1]} MP left)"
 
         # 1. Base Crit (LUK-driven, capped at 70%)
         base_crit = min(0.70, 0.05 + (luk_val * 0.01))
 
         # 2. Scenario / Tactical Crit Bonuses (deduplicated)
         applied_tags: set[str] = set(tactical_conditions or [])
-        if target and any(s.lower() in INCAPACITATED_STATUSES for s in target.status_effects):
+        if any(s.lower() in INCAPACITATED_STATUSES for s in target.status_effects):
             applied_tags.add("Target Stunned")
 
         tactical_bonus = sum(TACTICAL_CRIT_BONUSES.get(tag, 0) for tag in applied_tags)
@@ -863,30 +1012,37 @@ def roll_combat_action(
         is_crit = random.random() < total_crit_chance
         crit_mult = 1.5 if is_crit else 1.0
 
-        raw_damage = (base_power + (stat_val * 1.5) - target_defense) * elemental_multiplier * crit_mult * variance * gear_mult
+        weak_hit = False
+        defense = target_defense
+        if isinstance(target, Enemy):
+            # The save decides weakness and defense, not the model
+            weak_hit = target.weakness == element
+            elemental_multiplier = 1.5 if weak_hit else min(elemental_multiplier, 1.0)
+            defense = target.defense
+
+        raw_damage = (base_power + (stat_val * 1.5) - defense) * elemental_multiplier * crit_mult * variance * gear_mult
         final_damage = max(1, int(round(raw_damage)))
 
-        target_note = ""
-        if target:
-            target.hp = max(0, target.hp - final_damage)
-            target_note = f" | {target.name} HP: {target.hp}/{target.max_hp}"
-            if isinstance(target, Companion) and target.hp == 0 and target.status == "Active":
-                target.status = "Unconscious"
-                due_total = _to_total_minutes(state.day, state.time_hhmm) + 90
-                due_day, due_time = _from_total_minutes(due_total)
-                target.rescue_deadline = f"Day {due_day}, {due_time}"
-                target_note += f" (UNCONSCIOUS! Rescue window until {target.rescue_deadline})"
-            elif isinstance(target, Protagonist) and target.hp == 0:
-                target_note += (f" (PROTAGONIST AT 0 HP! Resolve defeat or respawn at '{state.last_safe_checkpoint}'.)")
-
-        unpaid = not attacker and bool(skill_name or extra_mp_cost)
-        if not target:
-            target_note = f" | '{target_name}' is untracked (enemy): no HP changed."
-        if unpaid:
-            target_note += f" | '{attacker_name}' is untracked: no MP deducted."
-        if not target or unpaid:
-            party = ", ".join([state.protagonist.name, *(c.name for c in state.recruited_roster)])
-            target_note += f" If you meant a party member ({party}), fix it with update_character_vitals; do not roll again."
+        target.hp = max(0, target.hp - final_damage)
+        target_note = f" | {target.name} HP: {target.hp}/{effective_max(state, target)[0]}"
+        if isinstance(target, Enemy):
+            if weak_hit:
+                target.weakness_discovered = True
+                target_note += f" | WEAKNESS HIT ({element} x1.5)"
+            if target.hp == 0:
+                target_note += " | " + _remove_enemy(state, target, "defeated")
+            else:
+                guard_note = _chip_guard(target, int(weak_hit) + int(is_crit))
+                if guard_note:
+                    target_note += f" | {guard_note}"
+        elif isinstance(target, Companion) and target.hp == 0 and target.status == "Active":
+            target.status = "Unconscious"
+            due_total = _to_total_minutes(state.day, state.time_hhmm) + 90
+            due_day, due_time = _from_total_minutes(due_total)
+            target.rescue_deadline = f"Day {due_day}, {due_time}"
+            target_note += f" (UNCONSCIOUS! Rescue window until {target.rescue_deadline})"
+        elif isinstance(target, Protagonist) and target.hp == 0:
+            target_note += f" (PROTAGONIST AT 0 HP! Resolve defeat or respawn at '{state.last_safe_checkpoint}'.)"
 
         save_state(state, save_path)
 
@@ -991,7 +1147,205 @@ def roll_stat_check(
 
 
 # ==============================================================================
-# 7. TOOL REGISTRIES FOR AGENT BINDING (Phase 3)
+# 7. ENEMY & STAT POINT TOOLS
+# ==============================================================================
+
+def spawn_enemies(save_path: SavePathArg, enemies: list[Enemy]) -> str:
+    """
+    Puts enemies into the fight and switches to Combat. Call it the moment a fight, ambush
+    or duel begins, BEFORE the first attack roll, and again for summons or reinforcements.
+    - Give each enemy a unique name ("Goblin A", "Goblin B").
+    - A swarm is one entry with `count` and a shared HP pool.
+    - Set level, rank, tier, max_hp, stats, defense, weakness, range and the telegraphed intent.
+    """
+    if not enemies:
+        return "Tool error: pass at least one enemy."
+    with _STATE_LOCK:
+        state = load_state(save_path)
+        party = {"protagonist", "player", state.protagonist.name.lower(),
+                 *(c.name.lower() for c in state.recruited_roster)}
+        present = {e.name.lower() for e in state.enemies}
+        taken = party | present
+        added, skipped = [], []
+        for enemy in enemies:
+            name = enemy.name.strip()
+            if not name or name.lower() in party or name.lower() in present:
+                skipped.append(enemy.name)
+                continue
+            unique, number = name, 2
+            while unique.lower() in taken:  # same name twice in one call
+                unique = f"{name} {number}"
+                number += 1
+            taken.add(unique.lower())
+            state.enemies.append(enemy.model_copy(update={"name": unique}))
+            added.append(f"{unique} (HP {enemy.hp}/{enemy.max_hp})")
+        if not added:
+            return f"Tool error: nothing spawned; already in the fight or a party name: {skipped}."
+        state.mode = "Combat"
+        state.combat_round = state.combat_round or 1
+        save_state(state, save_path)
+        note = f"Spawned: {', '.join(added)}. Use these exact names. Mode: Combat."
+        if skipped:
+            note += f" Skipped (already present or a party name): {skipped}."
+        return note
+
+
+def update_enemy(save_path: SavePathArg, updates: list[EnemyUpdate]) -> str:
+    """
+    Changes enemies that are in the fight. One call can cover all of them.
+    - Set intent and range each round.
+    - guard_damage: 1-2 after a successful stagger, trip, bash or bind check.
+    - weakness_discovered: when an Inspect check or lore reveals it.
+    - outcome: removes an enemy that is captured, fled, surrendered, or slain without an
+      attack roll.
+    HP and status changes go through update_character_vitals instead.
+    """
+    with _STATE_LOCK:
+        state = load_state(save_path)
+        notes: list[str] = []
+        found = False
+        for update in updates:
+            enemy = _find_enemy(state, update.name)
+            if not enemy:
+                notes.append(f"'{update.name}' is not in the fight")
+                continue
+            found = True
+            if update.outcome:
+                notes.append(_remove_enemy(state, enemy, update.outcome))
+                continue
+            changed = []
+            for field in ("range", "defense", "phase", "count", "intent"):
+                value = getattr(update, field)
+                if value is not None:
+                    setattr(enemy, field, value)
+                    changed.append(f"{field} {value}")
+            if update.weakness_discovered:
+                enemy.weakness_discovered = enemy.weakness is not None
+                changed.append(f"weakness: {enemy.weakness or 'none'}")
+            guard_note = _chip_guard(enemy, update.guard_damage)  # after intent: a break cancels it
+            if guard_note:
+                changed.append(guard_note)
+            notes.append(f"{enemy.name}: {', '.join(changed) or 'no change'}")
+        if not found:
+            return f"Tool error: {'; '.join(notes) or 'no updates given'}. Tracked: {_tracked_names(state)}."
+        save_state(state, save_path)
+        return " | ".join(notes)
+
+
+def _spend_stat_points(state: GameState, char: Character, spend: dict[str, int]) -> tuple[bool, str]:
+    """Moves unspent points into stats. Returns (changed, message)."""
+    total = sum(spend.values())
+    if min(spend.values()) < 0 or total <= 0:
+        return False, "Tool error: give a positive number of points to add to at least one stat."
+    if total > char.stat_points:
+        return False, (f"Action failed: {char.name} has {char.stat_points} unspent point(s), "
+                       f"tried to spend {total}. Nothing was changed.")
+    for stat, points in spend.items():
+        if points:
+            _change_base_stat(char, stat, points)
+    char.stat_points -= total
+    max_hp, max_mp = effective_max(state, char)
+    added = ", ".join(f"+{v} {k}" for k, v in spend.items() if v)
+    return True, (f"{char.name} allocated {added}. Unspent: {char.stat_points} | "
+                  f"HP {char.hp}/{max_hp}, MP {char.mp}/{max_mp}")
+
+
+def allocate_stat_points(
+    save_path: str,
+    STR: int = 0,
+    AGI: int = 0,
+    VIT: int = 0,
+    INT: int = 0,
+    LUK: int = 0,
+) -> str:
+    """
+    Spends the PROTAGONIST's points. Called by the app's sidebar only; it is deliberately
+    left out of GAMEPLAY_TOOLS so the model cannot call it.
+    """
+    with _STATE_LOCK:
+        state = load_state(save_path)
+        spend = {"STR": STR, "AGI": AGI, "VIT": VIT, "INT": INT, "LUK": LUK}
+        changed, message = _spend_stat_points(state, state.protagonist, spend)
+        if changed:
+            save_state(state, save_path)
+        return message
+
+
+def allocate_companion_stats(
+    save_path: SavePathArg,
+    companion_name: str,
+    STR: int = 0,
+    AGI: int = 0,
+    VIT: int = 0,
+    INT: int = 0,
+    LUK: int = 0,
+) -> str:
+    """
+    Spends a COMPANION's unspent level-up stat points. You choose where they go, to fit
+    the companion's combat style and personality. Each value is the number of points to ADD;
+    spend all of them. Each VIT point adds max HP and each INT point adds max MP.
+    The protagonist's points can only be assigned by the player, in the app.
+    """
+    with _STATE_LOCK:
+        state = load_state(save_path)
+        query = companion_name.strip().lower()
+        companion = next((c for c in state.recruited_roster if c.name.lower() == query), None)
+        if not companion:
+            names = ", ".join(c.name for c in state.recruited_roster) or "none"
+            return f"Tool error: '{companion_name}' is not a companion. Companions: {names}."
+        spend = {"STR": STR, "AGI": AGI, "VIT": VIT, "INT": INT, "LUK": LUK}
+        changed, message = _spend_stat_points(state, companion, spend)
+        if changed:
+            save_state(state, save_path)
+        return message
+
+
+def get_details(
+    save_path: SavePathArg,
+    topic: Literal["character", "gear", "quests", "chronicle"],
+    name: str | None = None,
+) -> str:
+    """
+    Read-only. Returns details left out of the Current Game State block. Call it before you
+    use or describe one of them; never guess.
+    - character: appearance, backstory, personality and skill descriptions of `name`.
+    - gear: what each item with bonuses grants (`name` for one item).
+    - quests: completed and failed quests (`name` for one quest).
+    - chronicle: the story log, including older entries.
+    """
+    with _STATE_LOCK:
+        state = load_state(save_path)
+
+    if topic == "character":
+        char = _find_character(state, name or "protagonist")
+        if not char:
+            return f"Tool error: '{name}' is not a party member. Enemies are already shown in the state block."
+        data = char.model_dump(mode="json", include={
+            "name", "age", "gender", "race", "appearance", "origin_backstory",
+            "personality_goal", "combat_style", "skills",
+        })
+    elif topic == "gear":
+        catalog = state.gear_catalog
+        if name:
+            key = find_key(catalog, clean_item_name(name))
+            if key not in catalog:
+                return f"'{name}' grants no bonuses."
+            catalog = {key: catalog[key]}
+        data = {item: describe_gear(gear) for item, gear in catalog.items()}
+    elif topic == "quests":
+        if name:
+            wanted = [q for q in state.quests if q.title.lower() == name.strip().lower()]
+        else:
+            wanted = [q for q in state.quests if q.status != "Active"]
+        data = [q.model_dump(mode="json") for q in wanted]
+    else:
+        data = state.chronicle_log[-40:]
+
+    return json.dumps(data, separators=(",", ":"), ensure_ascii=False)
+
+
+# ==============================================================================
+# 8. TOOL REGISTRIES FOR AGENT BINDING (Phase 3)
 # ==============================================================================
 
 SETUP_TOOLS = [
@@ -1010,4 +1364,8 @@ GAMEPLAY_TOOLS = [
     manage_quest,
     roll_combat_action,
     roll_stat_check,
-]
+    spawn_enemies,
+    update_enemy,
+    allocate_companion_stats,
+    get_details,
+]

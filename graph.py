@@ -13,7 +13,6 @@ from tools import (
     SETUP_TOOLS,
     _STATE_LOCK,
     SAVE_CREATED_PREFIX,
-    apply_currency_deltas_to_save,
     load_state,
     save_state,
     tick_status_effects,
@@ -23,19 +22,6 @@ SETUP_TOOL_OBJS = [StructuredTool.from_function(fn) for fn in SETUP_TOOLS]
 GAMEPLAY_TOOL_OBJS = [StructuredTool.from_function(fn) for fn in GAMEPLAY_TOOLS]
 TOOL_MAP = {t.name: t for t in SETUP_TOOL_OBJS + GAMEPLAY_TOOL_OBJS}
 
-
-def _turn_called_currency_tool(messages: list[AnyMessage]) -> bool:
-    markers = {
-        "manage_inventory_and_currency": "Currencies:",
-        "manage_quest": "Credited currencies:",
-    }
-    for msg in reversed(messages):
-        if isinstance(msg, HumanMessage):
-            break
-        if isinstance(msg, ToolMessage) and msg.name in markers:
-            if markers[msg.name] in str(msg.content):
-                return True
-    return False
 
 def _message_text(message: AnyMessage) -> str:
     content = message.content
@@ -55,7 +41,8 @@ def _turn_counts_as_round(messages: list[AnyMessage], mode: str) -> bool:
                 return False
             break
         if isinstance(msg, ToolMessage) and msg.name in ("roll_combat_action", "roll_stat_check"):
-            rolled = rolled or not str(msg.content).startswith("Tool error")
+            # Only rolls that happened count; refused calls don't advance the round
+            rolled = rolled or str(msg.content).startswith(("[Combat Roll]", "[System:"))
     return rolled or mode != "Combat"
 
 
@@ -66,33 +53,47 @@ class AgentState(TypedDict):
     sync_note: str
 
 
-def _trim_messages(messages: list[AnyMessage], max_messages: int = 20) -> list[AnyMessage]:
+PAST_TURNS_SENT = 6
+
+
+def _trim_messages(messages: list[AnyMessage], past_turns: int = PAST_TURNS_SENT) -> list[AnyMessage]:
     """
-    Trims message history to the most recent `max_messages` while ensuring
-    the slice starts on a HumanMessage so no ToolMessage is ever orphaned.
+    Builds the history the model sees: the last few finished turns as player message +
+    final reply only, then the whole current turn with its tool calls. It always starts
+    on a HumanMessage, and the stored messages are not changed.
     """
-    if len(messages) <= max_messages:
-        return messages
+    starts = [i for i, m in enumerate(messages) if isinstance(m, HumanMessage)]
+    if not starts:
+        return list(messages)
 
-    trimmed = messages[-max_messages:]
+    history: list[AnyMessage] = []
+    for begin, end in list(zip(starts, starts[1:]))[-past_turns:]:
+        reply = next(
+            (
+                m for m in reversed(messages[begin + 1:end])
+                if isinstance(m, AIMessage) and not m.tool_calls and _message_text(m)
+            ),
+            None,
+        )
+        if reply:
+            history += [messages[begin], reply]
+    return history + list(messages[starts[-1]:])
 
-    # Step forward until we hit a clean HumanMessage boundary
-    for idx, msg in enumerate(trimmed):
-        if isinstance(msg, HumanMessage):
-            return trimmed[idx:]
 
-    # Fallback: if the last `max_messages` contained no HumanMessage
-    # (e.g., an unusually long tool-call loop), walk back to the nearest one.
-    for idx in range(len(messages) - max_messages - 1, -1, -1):
-        if isinstance(messages[idx], HumanMessage):
-            return messages[idx:]
-
-    return trimmed
+def _opening_scene_pending(messages: list[AnyMessage]) -> bool:
+    """True from the moment the save is created until the GM has replied with Turn 1."""
+    for msg in reversed(messages):
+        if isinstance(msg, AIMessage) and not msg.tool_calls and _message_text(msg):
+            return False
+        if isinstance(msg, ToolMessage) and msg.name == "initialize_campaign_save":
+            if str(msg.content).startswith(SAVE_CREATED_PREFIX):
+                return True
+    return False
 
 
 def gm_node(state: AgentState) -> dict:
     save_path = state.get("save_path")
-    system_prompt = build_system_prompt(save_path)
+    system_prompt = build_system_prompt(save_path, _opening_scene_pending(state["messages"]))
     tools = GAMEPLAY_TOOL_OBJS if save_path else SETUP_TOOL_OBJS
     prompt_messages = [SystemMessage(content=system_prompt)] + _trim_messages(state["messages"])
     response = get_bound_llm(tools).invoke(prompt_messages)
@@ -168,7 +169,7 @@ def custom_tool_node(state: AgentState) -> dict:
             if name == "initialize_campaign_save":
                 hint = (
                     " Retry with ALL required keys: campaign_title, primary_subgenre, "
-                    "imported_mechanisms, difficulty_tone, starting_location, and protagonist."
+                    "difficulty_tone, starting_location, and protagonist."
                 )
             elif name == "roll_combat_action":
                 hint = (
@@ -176,6 +177,10 @@ def custom_tool_node(state: AgentState) -> dict:
                     "attacker_name, target_name, base_power (int), and stat_used "
                     "('STR', 'AGI', or 'INT')."
                 )
+            elif name == "spawn_enemies":
+                hint = " Retry with enemies=[{name, level, max_hp, ...}]; every enemy needs a name."
+            elif name == "update_enemy":
+                hint = " Retry with updates=[{name, ...changed fields}]."
             elif name == "manage_quest":
                 hint = (
                     " Retry manage_quest: use action='add' with quest={title, ...} "
@@ -199,67 +204,55 @@ def custom_tool_node(state: AgentState) -> dict:
 
 def finalize_turn_node(state: AgentState) -> dict:
     """
-    Bookkeeping pass after the GM replies. The GM reply stays as the narration;
-    this records missed currency/mode changes and counts down timed effects.
+    Bookkeeping pass after the GM replies. Everything comes from the saved state: it ends
+    combat when no enemies are left, counts down timed effects and advances the round.
+    The model is only called again if the GM reply was empty.
     """
     save_path = state.get("save_path")
     messages = state.get("messages") or []
-    already_used_currency_tool = _turn_called_currency_tool(messages)
-
     draft = messages[-1]
-    draft_missing = not _message_text(draft)
-    history = list(_trim_messages(messages))
-    if draft_missing:
-        history.pop()
-
-    system_prompt = build_system_prompt(save_path)
-    finalize_instruction = (
-        "Return a TurnResponse JSON object with this turn's bookkeeping. Do not rewrite the GM reply. "
-        "Put any NEW unrecorded currency gains/losses from this turn in `currency_deltas` "
-        "(canonical keys like {'System Coins': 15}); leave `currency_deltas` empty {} "
-        "if a tool already handled them. Never include quest rewards in `currency_deltas` (they are handled by manage_quest). "
-        "Only set `mode_override` if the turn explicitly enters Combat or returns to Exploration."
-    )
-    request = "Record the bookkeeping for this turn now."
-    if draft_missing:
-        request = "The GM reply for this turn is empty. Write it in `narration`, and record the bookkeeping."
-    prompt_messages = [
-        SystemMessage(content=f"{system_prompt}\n\n{finalize_instruction}"),
-        *history,
-        HumanMessage(content=request),
-    ]
-
     sync_notes: list[str] = []
-    try:
-        parsed = get_structured_turn_llm(TurnResponse).invoke(prompt_messages) or TurnResponse()
-    except Exception as exc:
-        # The GM already replied, so keep that reply and skip only the extra bookkeeping
-        parsed = TurnResponse()
-        sync_notes.append(f"Bookkeeping skipped: {exc}")
+    update: dict = {"finalized_turn": True}
+
+    if not _message_text(draft):
+        history = list(_trim_messages(messages))
+        history.pop()
+        instruction = "Return a TurnResponse JSON object with the missing GM reply in `narration`."
+        prompt_messages = [
+            SystemMessage(content=f"{build_system_prompt(save_path, _opening_scene_pending(messages))}\n\n{instruction}"),
+            *history,
+            HumanMessage(content="The GM reply for this turn is empty. Write it now."),
+        ]
+        try:
+            parsed = get_structured_turn_llm(TurnResponse).invoke(prompt_messages)
+        except Exception as exc:
+            parsed = None
+            sync_notes.append(f"Reply retry failed: {exc}")
+        if parsed and parsed.narration:
+            # Same id, so this replaces the empty reply instead of adding a second one
+            update["messages"] = [AIMessage(content=parsed.narration, id=draft.id)]
 
     if save_path:
-        if parsed.currency_deltas and not already_used_currency_tool:
-            currency_summary = apply_currency_deltas_to_save(save_path, parsed.currency_deltas)
-            if currency_summary:
-                sync_notes.append(currency_summary)
+        with _STATE_LOCK:
+            game_state = load_state(save_path)
+            if game_state.mode == "Combat" and not game_state.enemies:
+                game_state.mode = "Exploration"
+                game_state.combat_round = 0
+                save_state(game_state, save_path)
+                sync_notes.append("Mode -> Exploration (no enemies left)")
+            mode = game_state.mode
 
-        if parsed.mode_override in ("Exploration", "Combat"):
-            with _STATE_LOCK:
-                game_state = load_state(save_path)
-                if game_state.mode != parsed.mode_override:
-                    game_state.mode = parsed.mode_override
-                    save_state(game_state, save_path)
-                    sync_notes.append(f"Mode -> {parsed.mode_override}")
-
-        if _turn_counts_as_round(messages, load_state(save_path).mode):
+        if _turn_counts_as_round(messages, mode):
             expired = tick_status_effects(save_path)
             if expired.startswith("Expired"):
                 sync_notes.append(expired)
+            if mode == "Combat":
+                with _STATE_LOCK:
+                    game_state = load_state(save_path)
+                    game_state.combat_round += 1
+                    save_state(game_state, save_path)
 
-    update = {"sync_note": " | ".join(sync_notes), "finalized_turn": True}
-    if draft_missing:
-        # Same id, so this replaces the empty reply instead of adding a second one
-        update["messages"] = [AIMessage(content=parsed.narration, id=draft.id)]
+    update["sync_note"] = " | ".join(sync_notes)
     return update
 
 

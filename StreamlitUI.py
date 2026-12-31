@@ -8,8 +8,22 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.checkpoint.memory import MemorySaver
 
 from graph import build_graph, run_turn
-from models import Companion, GameState, Quest
-from tools import describe_gear, find_key, gear_bonuses, list_saves, load_state, SAVES_DIR, _STATE_LOCK
+from hud import build_combat_hud
+from models import Companion, GameState, Protagonist, Quest
+from tools import (
+    HP_PER_VIT,
+    MP_PER_INT,
+    SAVES_DIR,
+    STAT_KEYS,
+    _STATE_LOCK,
+    allocate_stat_points,
+    describe_gear,
+    effective_max,
+    find_key,
+    gear_bonuses,
+    list_saves,
+    load_state,
+)
 
 # ==============================================================================
 # 1. PAGE CONFIG & HELPERS
@@ -166,6 +180,29 @@ def _stat_metric(col, key: str, base: int, bonus: int) -> None:
     col.metric(key, base + bonus, delta=f"{bonus:+d} gear" if bonus else None)
 
 
+def _apply_stat_points(save_path: str, widget_keys: dict[str, str]) -> None:
+    """Button callback: runs before the page redraws, so the sheet shows the new numbers."""
+    spend = {stat: int(st.session_state.get(key) or 0) for stat, key in widget_keys.items()}
+    st.session_state.stat_notice = allocate_stat_points(save_path, **spend)
+
+
+def _render_stat_allocation(p: Protagonist, save_path: str) -> None:
+    st.markdown(f"**Unspent stat points: {p.stat_points}**")
+    # The keys change after every level-up or assignment, so the inputs start at 0 again
+    keys = {s: f"alloc_{s}_{Path(save_path).stem}_{p.level}_{p.stat_points}" for s in STAT_KEYS}
+    with st.form("stat_allocation"):
+        columns = [*st.columns(3), *st.columns(3)]
+        for column, stat in zip(columns, STAT_KEYS):
+            column.number_input(stat, min_value=0, max_value=p.stat_points, step=1, key=keys[stat])
+        st.caption(f"Each VIT point adds {HP_PER_VIT} max HP. Each INT point adds {MP_PER_INT} max MP.")
+        st.form_submit_button("Assign points", on_click=_apply_stat_points, args=(save_path, keys))
+
+
+def _show_hud(hud: str) -> None:
+    """One wrapped, monospaced line per combatant."""
+    st.markdown("  \n".join(f"`{line.replace('`', '')}`" for line in hud.splitlines()))
+
+
 def _render_companion_card(comp: Companion, state: GameState) -> None:
     icon = STATUS_ICONS.get(comp.status, "⚪")
     label = f"{icon} {comp.name} (Lv. {comp.level}) — {comp.status}"
@@ -174,10 +211,13 @@ def _render_companion_card(comp: Companion, state: GameState) -> None:
             st.warning(f"Rescue deadline: {comp.rescue_deadline}")
 
         st.caption(f"{comp.race} • {comp.combat_style}")
-        st.write(f"HP: **{comp.hp}/{comp.max_hp}**")
-        st.progress(_safe_ratio(comp.hp, comp.max_hp))
-        st.write(f"MP: **{comp.mp}/{comp.max_mp}**")
-        st.progress(_safe_ratio(comp.mp, comp.max_mp))
+        max_hp, max_mp = effective_max(state, comp)
+        st.write(f"HP: **{comp.hp}/{max_hp}**")
+        st.progress(_safe_ratio(comp.hp, max_hp))
+        st.write(f"MP: **{comp.mp}/{max_mp}**")
+        st.progress(_safe_ratio(comp.mp, max_mp))
+        if comp.stat_points:
+            st.caption(f"Unspent stat points: {comp.stat_points} (the GM assigns these)")
         st.write(f"Bond / Trust: **{comp.bond_trust}/100**")
         st.progress(_safe_ratio(comp.bond_trust, 100))
 
@@ -221,15 +261,7 @@ def _render_quest_card(quest: Quest, expanded: bool = False) -> None:
 
 def _render_live_sheet(state: GameState, save_path: str) -> None:
     st.markdown(f"### {state.campaign_title}")
-    mechanisms = (
-        f" + {', '.join(state.imported_mechanisms)}"
-        if state.imported_mechanisms
-        else ""
-    )
-    stream_badge = " • 👁️ Constellation Stream" if (state.primary_subgenre == "constellation_stream" or "constellation_stream" in state.imported_mechanisms) else ""
-    st.caption(
-        f"{state.primary_subgenre}{mechanisms} • {state.difficulty_tone}{stream_badge}"
-    )
+    st.caption(f"{state.primary_subgenre} • {state.difficulty_tone}")
 
     if state.mode == "Combat":
         st.error("⚔️ Mode: Combat")
@@ -250,11 +282,16 @@ def _render_live_sheet(state: GameState, save_path: str) -> None:
         p = state.protagonist
         st.markdown(f"**{p.name}** — Lv. {p.level}")
         st.caption(f"{p.rank_title} • {p.race} • {p.gender} • Age {p.age}")
+        if p.job_class:
+            st.caption(f"Class: {p.job_class}")
+        if p.titles:
+            st.caption("Titles: " + ", ".join(p.titles))
 
-        st.write(f"HP: **{p.hp}/{p.max_hp}**")
-        st.progress(_safe_ratio(p.hp, p.max_hp))
-        st.write(f"MP: **{p.mp}/{p.max_mp}**")
-        st.progress(_safe_ratio(p.mp, p.max_mp))
+        max_hp, max_mp = effective_max(state, p)
+        st.write(f"HP: **{p.hp}/{max_hp}**")
+        st.progress(_safe_ratio(p.hp, max_hp))
+        st.write(f"MP: **{p.mp}/{max_mp}**")
+        st.progress(_safe_ratio(p.mp, max_mp))
         st.write(f"XP: **{p.xp}/{p.max_xp}**")
         st.progress(_safe_ratio(p.xp, p.max_xp))
         if p.status_effects:
@@ -266,6 +303,12 @@ def _render_live_sheet(state: GameState, save_path: str) -> None:
             _stat_metric(col, key, p.stats.get(key, 10), gear_bonuses(state, p)[0][key])
         for col, key in zip(row2, ("INT", "LUK")):
             _stat_metric(col, key, p.stats.get(key, 10), gear_bonuses(state, p)[0][key])
+
+        if p.stat_points > 0:
+            _render_stat_allocation(p, save_path)
+        notice = st.session_state.pop("stat_notice", None)
+        if notice:
+            st.caption(notice)
 
         
 
@@ -405,6 +448,7 @@ def _render_sidebar() -> GameState | None:
                     try:
                         preview = load_state(selected_path)
                         recent = "\n".join(f"- {e}" for e in preview.chronicle_log[-3:])
+                        max_hp, max_mp = effective_max(preview, preview.protagonist)
                         st.session_state.chat_history.append(
                             {
                                 "role": "assistant",
@@ -414,12 +458,13 @@ def _render_sidebar() -> GameState | None:
                                     f"- **Location:** {preview.current_location}\n"
                                     f"- **Protagonist:** {preview.protagonist.name} "
                                     f"(Lv. {preview.protagonist.level} • "
-                                    f"HP {preview.protagonist.hp}/{preview.protagonist.max_hp} • "
-                                    f"MP {preview.protagonist.mp}/{preview.protagonist.max_mp})\n\n"
+                                    f"HP {preview.protagonist.hp}/{max_hp} • "
+                                    f"MP {preview.protagonist.mp}/{max_mp})\n\n"
                                     f"{'**Recent Beats:**' + chr(10) + recent if recent else ''}\n\n"
                                     "Type your next action below or click **Recap Scene** to resume with narration."
                                 ),
                                 "tools": [],
+                                "hud": build_combat_hud(preview),
                             }
                         )
                     except Exception as exc:
@@ -501,7 +546,7 @@ def _execute_turn(user_text: str) -> None:
             try:
                 config = {
                     "configurable": {"thread_id": st.session_state.thread_id},
-                    "recursion_limit": 16,
+                    "recursion_limit": 24,
                 }
                 result = run_turn(
                     st.session_state.graph, user_text, st.session_state.save_path, config
@@ -514,11 +559,15 @@ def _execute_turn(user_text: str) -> None:
                 narration, tool_logs = _extract_turn_output(result.get("messages", []))
                 if result.get("sync_note"):
                     tool_logs.append({"name": "state_sync", "result": result["sync_note"]})
+                # Kept in the UI only, so old HP values never reach the model
+                path = st.session_state.save_path
+                hud = build_combat_hud(load_state(path)) if path else ""
                 st.session_state.chat_history.append(
                     {
                         "role": "assistant",
                         "content": narration,
                         "tools": tool_logs,
+                        "hud": hud,
                     }
                 )
             except Exception as exc:
@@ -555,15 +604,17 @@ def main() -> None:
         st.markdown(
             "Start a new campaign below, or load an existing save from the sidebar."
         )
-        if st.button("Begin Step 1A Campaign Setup"):
+        if st.button("Begin Campaign Setup"):
             st.session_state.queued_prompt = (
-                "Begin Step 1A campaign setup. Pitch the available settings, "
-                "hybrid mechanism options, and difficulty/tone choices."
+                "Begin campaign setup. Pitch the available genres (or recreating a named work) "
+                "and the difficulty/tone choices."
             )
             st.rerun()
 
     for entry in st.session_state.chat_history:
         with st.chat_message(entry["role"]):
+            if entry.get("hud"):
+                _show_hud(entry["hud"])
             st.markdown(entry["content"])
             tools_used = entry.get("tools") or []
             if tools_used:
@@ -583,4 +634,4 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    main()

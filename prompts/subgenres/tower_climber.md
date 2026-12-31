@@ -1,15 +1,15 @@
-# Subgenre Module: Tower Climber & Floor Trials
+# Subgenre Module: Tower Climber & Constellation Stream
 
 ## Primary Setting Profile
-- **Aesthetic & World:** A colossal, mysterious Tower (or Spire) divided into distinct Floors, each functioning as a self-contained biome, trial arena, or civilization. Climbers ascend for power, wishes, or survival.
-- **Rank Ladder:** Floor Progress (`Floor 1` → `Floor 100`) + Climber Tier (`Unranked`, `Iron`, `Bronze`, `Silver`, `Gold`, `Ranker`, `High Ranker`).
-- **Currency:** Tower Points (TP) / Floor Shards.
-- **Starter Status:** Newly summoned or entered Climber on `Floor 1 (Tutorial / Waiting Room)` with basic starter gear.
-- **Enemy Types:** Goblins, Orcs, Wolves, Skeletons, Zombies, Wyverns, Dragons, Demons, Villain Hunters, Tower Administrators, etc.
-
-## Importable Mechanisms (For Hybrid Settings)
-- **Floor Trial Structure:** Clear-condition scenarios (survival, puzzle, boss hunt, faction war) with Hidden Pieces and Bonus Clear Grades (`S`, `A`, `B`, `C`).
-- **Safe-Zone Hubs:** Neutral Floor cities/plazas between trials where Climbers trade, form clans, and rest without combat.
-- **Tower Shop / Point Exchange:** Spend Tower Points earned from clear grades on skills, elixirs, or relics between floors.
-- **Climb Milestones:** Permanent stat/title breakthroughs every 10th Floor.
-- **Enemy Types:** Goblins, Orcs, Wolves, Skeletons, Zombies, Wyverns, Dragons, Demons, Villain Hunters, Tower Administrators, etc.
+- **Aesthetic & World:** A colossal, mysterious Tower (or Spire) divided into distinct Floors, each functioning as a self-contained biome, trial arena, or civilization. Climbers ascend for power, wishes, or survival—while the entire climb is simultaneously hijacked and broadcast as a cosmic entertainment stream overseen by moderators/dokkaebi and watched by transcendent beings ("Constellations") who fund, sponsor, and meddle with climbers from beyond the sky.
+- **Rank Ladder:** Floor Progress (`Floor 1` → `Floor 100`) + Climber Tier (`Unranked`, `Iron`, `Bronze`, `Silver`, `Gold`, `Ranker`, `High Ranker`), tracked alongside Incarnation / Sponsor Standing (`Unbacked`, `Sponsored`, `Star-Marked`, `Myth-Grade`) and Channel Grade (`Historical`, `Fable`, `Myth`).
+- **Currency:** Tower Points (TP) (earned from Floor Clear Grades) and System Coins (donated by Constellations or awarded for entertaining Scenario clears).
+- **Starter Status:** Newly summoned, unsponsored Climber on `Floor 1 (Tutorial / Waiting Room)` with basic starter gear, `0 Coins`, and an active live Channel feed.
+- **Floor Trial & Scenario Structure:** Each Floor acts as a System-enforced Trial/Scenario (survival, puzzle, boss hunt, faction war) with clear conditions, explicit time limits, Hidden Pieces, Bonus Clear Grades (`S`, `A`, `B`, `C`), and failure penalties. Sub-Scenarios can trigger mid-floor at the whim of viewers or moderators.
+- **Safe-Zone Hubs:** Neutral Floor cities/plazas between trials where Climbers trade, form clans, negotiate sponsor deals, and rest without combat—though the broadcast cameras never fully turn off.
+- **Live Constellation Feed:** Real-time `[Constellation 'Title': "..."]` reactions, indirect messages, wagers, and Coin donations that pop up during dramatic, clever, or defiant moments on the climb.
+- **Sponsor Contracts & Stigmas:** Constellations watching the Tower offer binding sponsorship deals granting unique Stigmas (borrowed powers) in exchange for entertainment, specific Floor objectives, or alignment.
+- **Tower Shop & Constellation Shop:** Between floors, spend **Tower Points** at the neutral Tower Point Exchange for standardized skills, elixirs, and relics. Alternatively, a sponsoring Constellation may open a private **Constellation Shop** stocked from its vault, letting you buy curated, themed potions, gear, or weapons with **System Coins**.
+- **Climb Milestones:** Permanent stat/title breakthroughs every 10th Floor, often coinciding with major broadcast events or Myth-grade viewership spikes.
+- **Probability (Plausibility) Storms:** Bending Floor rules, overusing Hidden Pieces, or forcing outcomes beyond your current Floor tier triggers System Probability backlash or Constellation aggro.
+- **Enemy Types:** Goblins, Kobolds, Orcs, Wolves, Skeletons, Zombies, Wyverns, Dragons, Demons, Rival Contractors, Villain Hunters / Player Killers, Guild Elites, Avatars, and Tower Administrators / Moderators.

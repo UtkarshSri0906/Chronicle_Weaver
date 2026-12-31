@@ -1,5 +1,5 @@
 import re
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from pydantic.json_schema import SkipJsonSchema, WithJsonSchema
 from typing_extensions import Annotated, Any, Literal, TypedDict
 import ast
@@ -9,7 +9,6 @@ import string
 SubgenreKey = Literal[
     "tower_climber",
     "gates_hunters",
-    "constellation_stream",
     "regressor_estate",
     "murim_martial",
     "magic_academy",
@@ -136,6 +135,7 @@ class Character(BaseModel):
     skills: list[Skill] = Field(default_factory=list)
     status_effects: list[str] = Field(default_factory=list)
     effect_rounds: SkipJsonSchema[dict[str, int]] = Field(default_factory=dict)
+    stat_points: SkipJsonSchema[int] = 0  # unspent level-up points
         
 class InventoryItem(BaseModel):
     quantity: int = Field(default=1, ge=1)
@@ -196,6 +196,9 @@ class Protagonist(Character):
     def parse_inventory(cls, value: Any) -> Any:
         return _parse_inventory(value)
     
+    job_class: str = ""
+    titles: list[str] = Field(default_factory=list)
+
     currencies: dict[str, int] = Field(
     default_factory=dict,
     description='Mapping of currency name to integer amount, e.g. {"Copper Coins": 12, "Gold": 5}. Pass a JSON object, not a string.',
@@ -244,10 +247,71 @@ class Quest(BaseModel):
     deadline: str = ""  # e.g., "Day 5, 18:00" if time-sensitive
     assigned_members: list[str] = Field(default_factory=list) # Name of the protagonist or companion assigned to the quest
 
+EnemyRange = Literal["Close", "Mid", "Far"]
+DEFAULT_GUARD = 3
+
+
+class Enemy(BaseModel):
+    """A hostile still in the fight. Removed from GameState once slain or captured."""
+    name: str
+    level: int = 1
+    rank: str = ""  # e.g. "E-Rank"
+    tier: Literal["Regular", "Elite", "Boss"] = "Regular"
+    count: int = Field(default=1, ge=1, description="Bodies in a swarm that shares one HP pool.")
+    max_hp: int = Field(default=50, ge=1)
+    hp: SkipJsonSchema[int] = 0
+    max_mp: int = Field(default=0, ge=0)
+    mp: SkipJsonSchema[int] = 0
+    stats: Stats = Field(default_factory=lambda: {"STR": 10, "AGI": 10, "VIT": 10, "INT": 10, "LUK": 10})
+    defense: int = 5
+    max_guard: int = Field(default=0, ge=0, description="Guard/Stagger points. Elites and bosses get 3 if left at 0.")
+    guard: SkipJsonSchema[int] = 0
+    weakness: AttackElement | None = None
+    weakness_discovered: SkipJsonSchema[bool] = False
+    range: EnemyRange = "Mid"
+    intent: str = Field(default="", description="Telegraphed next move.")
+    phase: int = 1
+    status_effects: list[str] = Field(default_factory=list)
+    effect_rounds: SkipJsonSchema[dict[str, int]] = Field(default_factory=dict)
+
+    @model_validator(mode="before")
+    @classmethod
+    def fill_current_values(cls, data: Any) -> Any:
+        """A newly spawned enemy starts with full HP, MP and Guard."""
+        if not isinstance(data, dict):
+            return data
+        data = dict(data)
+        if data.get("tier") in ("Elite", "Boss") and not data.get("max_guard"):
+            data["max_guard"] = DEFAULT_GUARD
+        data.setdefault("hp", data.get("max_hp", 50))
+        data.setdefault("mp", data.get("max_mp", 0))
+        data.setdefault("guard", data.get("max_guard", 0))
+        return data
+
+    @field_validator("stats", mode="before")
+    @classmethod
+    def fill_missing_stats(cls, value: Any) -> Any:
+        if isinstance(value, dict):
+            return {"STR": 10, "AGI": 10, "VIT": 10, "INT": 10, "LUK": 10, **value}
+        return value
+
+
+class EnemyUpdate(BaseModel):
+    """A change to one enemy. Leave a field out to keep its current value."""
+    name: str
+    intent: str | None = None
+    range: EnemyRange | None = None
+    guard_damage: int = Field(default=0, ge=0)
+    defense: int | None = None
+    phase: int | None = None
+    count: int | None = Field(default=None, ge=1)
+    weakness_discovered: bool = False
+    outcome: Literal["slain", "captured", "fled", "surrendered"] | None = None
+
+
 class GameState(BaseModel):
     campaign_title: str
     primary_subgenre: SubgenreKey
-    imported_mechanisms: list[SubgenreKey] = Field(default_factory=list)
     difficulty_tone: str
     mode: Literal["Exploration", "Combat"] = "Exploration"  # switches to "combat" during fights
     day: int = 1
@@ -259,14 +323,8 @@ class GameState(BaseModel):
     quests: list[Quest] = Field(default_factory=list)
     gear_catalog: dict[str, Gear] = Field(default_factory=dict)  # item name -> bonuses
     chronicle_log: list[str] = Field(default_factory=list)
+    enemies: list[Enemy] = Field(default_factory=list)  # only those still in the fight
+    combat_round: int = 0  # 0 outside combat
     
 class TurnResponse(BaseModel):
-    narration: str = Field(default="", description="Leave empty unless told the GM reply for this turn is empty.")
-    currency_deltas: dict[str, int] = Field(
-        default_factory=dict,
-        description="Canonical currency gains/losses for this turn, e.g. {'System Coins': 15}.",
-    )
-    mode_override: Literal["Exploration", "Combat"] | None = Field(
-        default=None,
-        description="Only set if the turn explicitly ends combat ('Exploration') or enters it ('Combat').",
-    )
+    narration: str = Field(default="", description="The GM reply for this turn.")
